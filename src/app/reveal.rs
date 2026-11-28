@@ -1,30 +1,26 @@
 //! A list that folds open and closed: a repo's worktrees, a group of changed files; and
 //! the terminal panel, opening and closing. iced 0.14 can't animate a widget's height (a
-//! container's height is a fixed size or a fill, never "a share of its content's") or
-//! fade it (there's no opacity), so this does both for its content.
+//! container's height is a fixed size or a fill, never "a share of its content's"), so
+//! this does it for its content.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell, overlay, renderer};
-use iced::{Color, Element, Event, Length, Rectangle, Size, Theme, Vector, mouse};
+use iced::{Element, Event, Length, Rectangle, Size, Theme, Vector, mouse};
 
 use super::Message;
 
 /// `content`, `shown` of the way open: 0 is folded away (no height), 1 is all of it
 /// (more would be taller, with room under it). It's laid out whole and cut to that
-/// height, then faded in the same measure by
-/// drawing `background` over it, see-through by as much as it's shown: the panel
-/// under the list, so that's the same as fading the list itself.
+/// height; it isn't faded.
 pub(super) fn reveal<'a>(
     content: impl Into<Element<'a, Message>>,
     shown: f32,
-    background: Color,
 ) -> Element<'a, Message> {
     Element::new(Reveal {
         content: content.into(),
         height: None,
         shown: shown.max(0.0),
-        background,
     })
 }
 
@@ -35,13 +31,11 @@ pub(super) fn reveal_at_height<'a>(
     content: impl Into<Element<'a, Message>>,
     height: f32,
     shown: f32,
-    background: Color,
 ) -> Element<'a, Message> {
     Element::new(Reveal {
         content: content.into(),
         height: Some(height),
         shown: shown.max(0.0),
-        background,
     })
 }
 
@@ -50,7 +44,6 @@ struct Reveal<'a> {
     /// The height the content is laid out at; `None` for as tall as it wants.
     height: Option<f32>,
     shown: f32,
-    background: Color,
 }
 
 impl Widget<Message, Theme, iced::Renderer> for Reveal<'_> {
@@ -163,21 +156,6 @@ impl Widget<Message, Theme, iced::Renderer> for Reveal<'_> {
                 content_viewport,
             );
         });
-
-        // In a layer of its own, after the content's: within one layer iced draws
-        // every background before any text, so the text would show through.
-        let fade = 1.0 - self.shown.min(1.0);
-        if fade > 0.0 {
-            renderer.with_layer(clip, |renderer| {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds,
-                        ..renderer::Quad::default()
-                    },
-                    self.background.scale_alpha(fade),
-                );
-            });
-        }
     }
 
     fn mouse_interaction(

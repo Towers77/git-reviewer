@@ -137,7 +137,7 @@ pub mod motion {
 
     use iced::animation::Easing;
 
-    pub const DURATION: Duration = Duration::from_millis(240);
+    pub const DURATION: Duration = Duration::from_millis(180);
     /// A plain ease-in-out (a sine curve, close to CSS's `ease-in-out`): it never runs
     /// past either end.
     pub const EASING: Easing = Easing::EaseInOut;

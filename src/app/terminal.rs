@@ -286,7 +286,6 @@ impl App {
                 TerminalView::show(&shell.terminal).map(Message::Terminal),
                 full,
                 open,
-                c.background,
             ));
         }
         Some(panel.into())

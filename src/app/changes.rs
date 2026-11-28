@@ -296,7 +296,7 @@ impl App {
                 let rows = files
                     .into_iter()
                     .map(|(file, kind)| self.file_row(file, kind));
-                group = group.push(reveal(column(rows).spacing(1), shown, c.panel));
+                group = group.push(reveal(column(rows).spacing(1), shown));
             }
             Some(group.into())
         };

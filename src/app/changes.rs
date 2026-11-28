@@ -86,6 +86,29 @@ impl App {
                     .wrapping(Wrapping::None),
             );
         }
+        // A merge in progress: what's being merged in, and a way out of it.
+        if let Some(merge) = &status.merge {
+            let abort = button(text("Abort").size(text_sizes::SMALL).center())
+                .on_press(Message::AbortMergeRequested)
+                .padding([2.0, 10.0])
+                .style(theme::danger_button(c));
+            header = header.push(
+                row![
+                    icon(icons::GIT_MERGE, icon_sizes::ROW, c.conflict),
+                    container(
+                        ellipsized_text(format!("Merging {}", merge.name))
+                            .size(text_sizes::SMALL)
+                            .color(c.conflict)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Fill),
+                    abort,
+                ]
+                .spacing(6)
+                .align_y(Center)
+                .padding(Padding::ZERO.top(6.0)),
+            );
+        }
         header
             .padding(Padding::from([layouts::PANEL_PADDING_Y, layouts::PANEL_PADDING_X]).top(14.0))
             .into()
@@ -95,15 +118,29 @@ impl App {
         let c = &self.colors;
         let staged_count = status.files.iter().filter(|f| f.staged.is_some()).count();
         let unstaged_count = status.files.iter().filter(|f| f.unstaged.is_some()).count();
+        let conflicts = status.conflict_count();
+        let merging = status.merge.is_some();
         let counts = status.upstream.as_ref().and_then(|u| u.counts);
-        let can_commit = staged_count > 0 && !self.commit_message.is_empty();
+        // git refuses to commit while any file is still conflicted. A merge can be
+        // committed with nothing staged: resolved to exactly what was here before, it
+        // still records that the other branch was merged.
+        let can_commit =
+            (staged_count > 0 || merging) && conflicts == 0 && !self.commit_message.is_empty();
 
         // What the primary button shows and does, VS Code-style: Commit while there are
         // changes, then Sync while ahead/behind the upstream, Publish if there's none.
         // While a Sync/Publish runs it stays on that action, disabled, icon spinning.
+        // Conflicts left to resolve come first: until then, there's nothing to do.
         let (icon_bytes, title, counts_text, on_press) = match self.remote_op {
             Some((RemoteOp::Sync, _)) => (Some(icons::SYNC), "Sync changes", None, None),
             Some((RemoteOp::Publish, _)) => (Some(icons::SYNC), "Publish", None, None),
+            None if conflicts > 0 => (None, "Resolve conflicts to commit", None, None),
+            None if merging => (
+                Some(icons::CHECK),
+                "Commit merge",
+                None,
+                can_commit.then_some(Message::Commit),
+            ),
             None => match (staged_count, unstaged_count, counts) {
                 (1.., _, _) => (
                     Some(icons::CHECK),
@@ -184,20 +221,27 @@ impl App {
     fn file_list<'a>(&'a self, status: &'a Status) -> Element<'a, Message> {
         let c = &self.colors;
         if status.files.is_empty() {
-            return empty_state("No changes in this worktree", c.text_muted)
-                .center_x(Fill)
-                .into();
+            // Resolved to exactly what was here before: the merge still needs its commit.
+            let message = if status.merge.is_some() {
+                "No changes left. Commit the merge to finish it."
+            } else {
+                "No changes in this worktree"
+            };
+            return empty_state(message, c.text_muted).center_x(Fill).into();
         }
 
-        // One group per side of the index; like VS Code, an empty group isn't shown,
-        // and a collapsed one shows just its header.
+        // One group for the conflicted files, then one per side of the index, as in VS
+        // Code; an empty group isn't shown, and a collapsed one shows just its header.
         let group = |title: &str, section: Section| -> Option<Element<'a, Message>> {
-            let staged = section == Section::Staged;
-            let files: Vec<(&FileEntry, ChangeKind)> = status
+            let files: Vec<(&FileEntry, RowKind)> = status
                 .files
                 .iter()
                 .filter_map(|file| {
-                    let kind = if staged { file.staged } else { file.unstaged }?;
+                    let kind = match section {
+                        Section::Merge => file.conflict.map(|_| RowKind::Conflicted),
+                        Section::Staged => file.staged.map(RowKind::Staged),
+                        _ => file.unstaged.map(RowKind::Unstaged),
+                    }?;
                     Some((file, kind))
                 })
                 .collect();
@@ -205,13 +249,42 @@ impl App {
                 return None;
             }
 
+            let header_actions = match section {
+                Section::Merge => {
+                    let paths = files.iter().map(|(file, _)| file.path.clone()).collect();
+                    row![icon_button(
+                        c,
+                        icons::PLUS,
+                        Message::ResolveRequested(paths),
+                        false
+                    )]
+                }
+                Section::Staged => row![icon_button(c, icons::MINUS, Message::UnstageAll, false)],
+                _ => row![
+                    icon_button(
+                        c,
+                        icons::DISCARD,
+                        Message::DiscardRequested(DiscardScope::All),
+                        false
+                    ),
+                    icon_button(c, icons::PLUS, Message::StageAll, false),
+                ],
+            };
+
             let shown = self.fold(&section);
-            let mut group = column![section_header(c, title, files.len(), section, shown)];
+            let mut group = column![section_header(
+                c,
+                title,
+                files.len(),
+                section,
+                shown,
+                header_actions
+            )];
             // Built while any of it shows, folding included.
             if shown > 0.0 {
                 let rows = files
                     .into_iter()
-                    .map(|(file, kind)| self.file_row(file, kind, staged));
+                    .map(|(file, kind)| self.file_row(file, kind));
                 group = group.push(reveal(column(rows).spacing(1), shown, c.panel));
             }
             Some(group.into())
@@ -219,6 +292,7 @@ impl App {
 
         // `flatten` drops hidden groups, so a lone group gets no stray SECTION_GAP.
         let groups = [
+            group("MERGE CHANGES", Section::Merge),
             group("STAGED CHANGES", Section::Staged),
             group("CHANGES", Section::Changes),
         ]
@@ -230,19 +304,13 @@ impl App {
             .into()
     }
 
-    fn file_row<'a>(
-        &'a self,
-        file: &'a FileEntry,
-        kind: ChangeKind,
-        staged: bool,
-    ) -> Element<'a, Message> {
+    fn file_row<'a>(&'a self, file: &'a FileEntry, kind: RowKind) -> Element<'a, Message> {
         let c = &self.colors;
-        let source = if staged {
-            DiffSource::Staged
-        } else if kind == ChangeKind::Untracked {
-            DiffSource::Untracked
-        } else {
-            DiffSource::Unstaged
+        let source = match kind {
+            RowKind::Conflicted => DiffSource::Conflicted,
+            RowKind::Staged(_) => DiffSource::Staged,
+            RowKind::Unstaged(ChangeKind::Untracked) => DiffSource::Untracked,
+            RowKind::Unstaged(_) => DiffSource::Unstaged,
         };
         let is_selected = self
             .selected_file
@@ -250,33 +318,48 @@ impl App {
             .is_some_and(|(path, selected_source)| {
                 *path == file.path && *selected_source == source
             });
-        // VS Code's order: discard first, then stage; a staged file can only be unstaged.
-        let actions = if staged {
-            row![icon_button(
+        // VS Code's order: discard first, then stage; a staged file can only be unstaged,
+        // and a conflicted one only marked resolved (staged).
+        let actions = match kind {
+            RowKind::Conflicted => row![icon_button(
+                c,
+                icons::PLUS,
+                Message::ResolveRequested(vec![file.path.clone()]),
+                is_selected,
+            )],
+            RowKind::Staged(_) => row![icon_button(
                 c,
                 icons::MINUS,
                 Message::Unstage(file.path.clone()),
                 is_selected,
-            )]
-        } else {
-            let discard = DiscardScope::File {
-                path: file.path.clone(),
-                untracked: kind == ChangeKind::Untracked,
-            };
-            row![
-                icon_button(
-                    c,
-                    icons::DISCARD,
-                    Message::DiscardRequested(discard),
-                    is_selected
-                ),
-                icon_button(
-                    c,
-                    icons::PLUS,
-                    Message::Stage(file.path.clone()),
-                    is_selected
-                ),
-            ]
+            )],
+            RowKind::Unstaged(change) => {
+                let discard = DiscardScope::File {
+                    path: file.path.clone(),
+                    untracked: change == ChangeKind::Untracked,
+                };
+                row![
+                    icon_button(
+                        c,
+                        icons::DISCARD,
+                        Message::DiscardRequested(discard),
+                        is_selected
+                    ),
+                    icon_button(
+                        c,
+                        icons::PLUS,
+                        Message::Stage(file.path.clone()),
+                        is_selected
+                    ),
+                ]
+            }
+        };
+        let (letter, letter_color) = match kind {
+            // VS Code's letter for every kind of conflict.
+            RowKind::Conflicted => ('!', c.conflict),
+            RowKind::Staged(change) | RowKind::Unstaged(change) => {
+                (change.to_code(), kind_color(c, change))
+            }
         };
         let (dir, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
 
@@ -303,9 +386,9 @@ impl App {
             row![
                 file_icon(&file.path),
                 container(name_and_dir).width(Fill),
-                text(kind.to_code().to_string())
+                text(letter.to_string())
                     .font(fonts::UI_SEMIBOLD)
-                    .color(kind_color(c, kind))
+                    .color(letter_color)
                     .width(STATUS_LETTER_WIDTH)
                     .align_x(Horizontal::Center),
             ]
@@ -421,36 +504,31 @@ fn commit_shortcut(key_press: KeyPress, can_commit: bool) -> Option<Binding<Mess
     Binding::from_key_press(key_press)
 }
 
-/// "STAGED CHANGES" and its file count in a chip (green for staged, yellow for changes)
-/// behind a chevron, with its stage-all / unstage-all buttons on the right. Clicking
-/// anywhere else on it folds the group away or opens it again.
+/// What a file row is, by the group it's in: a conflicted file, or a file's staged or
+/// unstaged change.
+#[derive(Debug, Clone, Copy)]
+enum RowKind {
+    Conflicted,
+    Staged(ChangeKind),
+    Unstaged(ChangeKind),
+}
+
+/// "STAGED CHANGES" and its file count in a chip (peach for merge changes, green for
+/// staged, yellow for changes) behind a chevron, with the group's `actions` (stage all,
+/// unstage all...) on the right. Clicking anywhere else on it folds the group away or
+/// opens it again.
 fn section_header<'a>(
     c: &Colors,
     title: &str,
     count: usize,
     section: Section,
     shown: f32,
+    actions: Row<'a, Message>,
 ) -> Element<'a, Message> {
-    let (actions, chip_color, chip_background) = if section == Section::Staged {
-        (
-            row![icon_button(c, icons::MINUS, Message::UnstageAll, false)],
-            c.added,
-            c.added_chip,
-        )
-    } else {
-        (
-            row![
-                icon_button(
-                    c,
-                    icons::DISCARD,
-                    Message::DiscardRequested(DiscardScope::All),
-                    false
-                ),
-                icon_button(c, icons::PLUS, Message::StageAll, false),
-            ],
-            c.modified,
-            c.modified_chip,
-        )
+    let (chip_color, chip_background) = match section {
+        Section::Merge => (c.conflict, c.conflict_chip),
+        Section::Staged => (c.added, c.added_chip),
+        _ => (c.modified, c.modified_chip),
     };
 
     let title = button(

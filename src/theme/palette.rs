@@ -384,6 +384,10 @@ pub struct Colors {
     /// behind text in the color itself. Yellow for changes, green for staged ones.
     pub modified_chip: Color,
     pub added_chip: Color,
+    /// Merge conflicts: their `!` status letter and chips. Peach, since red already
+    /// means deleted.
+    pub conflict: Color,
+    pub conflict_chip: Color,
     /// Diff rows: the status color over the background.
     pub added_tint: Color,
     pub removed_tint: Color,
@@ -391,6 +395,58 @@ pub struct Colors {
     /// sticky gutter is drawn over the code when the diff scrolls sideways.
     pub added_gutter: Color,
     pub removed_gutter: Color,
+    /// A conflicted file's rows, by the part of a conflict they're in.
+    pub conflict_rows: ConflictRows,
+}
+
+/// One kind of diff row's tint: see-through behind the code, opaque in the gutter (see
+/// `Colors::added_tint` and `added_gutter`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowTint {
+    pub code: Color,
+    pub gutter: Color,
+}
+
+/// The tints of a conflicted file's rows, like VS Code's: the current change green, the
+/// incoming one blue, the common ancestor's lines gray, each marker line a step
+/// stronger than the lines under it. The `=======` between the sides isn't tinted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConflictRows {
+    pub current_marker: RowTint,
+    pub current: RowTint,
+    pub base_marker: RowTint,
+    pub base: RowTint,
+    pub incoming: RowTint,
+    pub incoming_marker: RowTint,
+}
+
+impl ConflictRows {
+    fn new(background: Rgb, text: Rgb, green: Rgb, blue: Rgb) -> ConflictRows {
+        // The lines as strong as added and removed ones; the markers about twice that.
+        let tint = |color: Rgb, strong: bool| {
+            let (alpha, mix) = if strong { (0.28, 0.38) } else { (0.12, 0.2) };
+            RowTint {
+                code: color.alpha(alpha),
+                gutter: background.mix(color, mix).color(),
+            }
+        };
+        // Gray is the text color, fainter: at full strength it would be nearly white.
+        let gray = |strong: bool| {
+            let (alpha, mix) = if strong { (0.12, 0.16) } else { (0.05, 0.08) };
+            RowTint {
+                code: text.alpha(alpha),
+                gutter: background.mix(text, mix).color(),
+            }
+        };
+        ConflictRows {
+            current_marker: tint(green, true),
+            current: tint(green, false),
+            base_marker: gray(true),
+            base: gray(false),
+            incoming: tint(blue, false),
+            incoming_marker: tint(blue, true),
+        }
+    }
 }
 
 impl Colors {
@@ -422,6 +478,8 @@ impl Colors {
         let red = named(Accent::Red);
         let green = named(Accent::Green);
         let yellow = named(Accent::Yellow);
+        let peach = named(Accent::Peach);
+        let blue = named(Accent::Blue);
 
         Colors {
             light,
@@ -447,14 +505,17 @@ impl Colors {
             modified: yellow.color(),
             added: green.color(),
             added_border: green.alpha(0.35),
-            renamed: named(Accent::Blue).color(),
+            renamed: blue.color(),
             deleted: red.color(),
             modified_chip: yellow.alpha(CHIP_ALPHA),
             added_chip: green.alpha(CHIP_ALPHA),
+            conflict: peach.color(),
+            conflict_chip: peach.alpha(CHIP_ALPHA),
             added_tint: green.alpha(0.12),
             removed_tint: red.alpha(0.12),
             added_gutter: background.mix(green, 0.2).color(),
             removed_gutter: background.mix(red, 0.2).color(),
+            conflict_rows: ConflictRows::new(background, text, green, blue),
         }
     }
 
@@ -490,10 +551,14 @@ impl Colors {
             deleted: f(self.deleted),
             modified_chip: f(self.modified_chip),
             added_chip: f(self.added_chip),
+            conflict: f(self.conflict),
+            conflict_chip: f(self.conflict_chip),
             added_tint: f(self.added_tint),
             removed_tint: f(self.removed_tint),
             added_gutter: f(self.added_gutter),
             removed_gutter: f(self.removed_gutter),
+            // Toasts never draw a diff.
+            conflict_rows: self.conflict_rows,
         }
     }
 

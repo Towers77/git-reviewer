@@ -350,16 +350,17 @@ fn initials(name: &str) -> String {
 
 /// A count in a chip: `color` text on `background`, centered in a fixed height.
 pub(super) fn chip<'a>(count: usize, color: Color, background: Color) -> Element<'a, Message> {
-    container(
-        text(count.to_string())
-            .size(text_sizes::TAG)
-            .font(fonts::UI_BOLD),
-    )
-    .height(layouts::CHIP_HEIGHT)
-    .padding([0.0, 6.0])
-    .align_y(Center)
-    .style(theme::chip(color, background))
-    .into()
+    labeled_chip(count.to_string(), color, background)
+}
+
+/// `chip`, with any short text in it.
+fn labeled_chip<'a>(label: String, color: Color, background: Color) -> Element<'a, Message> {
+    container(text(label).size(text_sizes::TAG).font(fonts::UI_BOLD))
+        .height(layouts::CHIP_HEIGHT)
+        .padding([0.0, 6.0])
+        .align_y(Center)
+        .style(theme::chip(color, background))
+        .into()
 }
 
 /// A repo's badge: its initials, centered in a fixed box, on its color.
@@ -434,9 +435,20 @@ fn worktree_view<'a>(
     ]
     .spacing(layouts::GAP)
     .align_y(Center);
-    // Pushed only when there's a count: a `None` child would still take a gap.
-    if let Some(count) = status.map(|s| s.change_count()).filter(|count| *count > 0) {
-        content = content.push(chip(count, c.modified, c.modified_chip));
+    // Pushed only when there's a count: a `None` child would still take a gap. Conflicts
+    // get a peach pill of their own, before the yellow one with the other changes, so a
+    // worktree stuck mid-merge stands out.
+    let conflicts = status.map_or(0, |s| s.conflict_count());
+    let changes = status.map_or(0, |s| s.change_count() - conflicts);
+    if conflicts > 0 {
+        content = content.push(labeled_chip(
+            format!("! {conflicts}"),
+            c.conflict,
+            c.conflict_chip,
+        ));
+    }
+    if changes > 0 {
+        content = content.push(chip(changes, c.modified, c.modified_chip));
     }
 
     button(content)

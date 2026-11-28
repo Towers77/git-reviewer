@@ -91,6 +91,16 @@ pub enum Message {
     /// The confirmation dialog closed; `true` if the user said yes.
     DiscardAnswered(DiscardPlan, bool),
     Stage(String),
+    /// A merge change's +, or its group's: mark these conflicted files resolved.
+    ResolveRequested(Vec<String>),
+    /// Which of them still have conflicts in them (see `Worktree::files_with_conflicts`).
+    ResolveChecked(ResolvePlan, Result<Vec<String>, GitError>),
+    /// The "still has conflicts" dialog closed; `true` if the user said yes.
+    ResolveAnswered(ResolvePlan, bool),
+    /// The changes header's Abort button: ask, then abort the merge in progress.
+    AbortMergeRequested,
+    /// The Abort dialog closed, for that worktree's merge; `true` if the user said yes.
+    AbortMergeAnswered(PathBuf, bool),
     Unstage(String),
     StageAll,
     UnstageAll,
@@ -159,6 +169,8 @@ pub enum OpenMenu {
 /// A list section that folds away when its header is clicked, like VS Code's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Section {
+    /// The conflicted files group ("MERGE CHANGES").
+    Merge,
     /// The staged files group.
     Staged,
     /// The unstaged files group ("CHANGES").
@@ -209,6 +221,14 @@ pub struct DiscardPlan {
     worktree: PathBuf,
     /// `(path, is_untracked)`, as listed when the button was clicked.
     files: Vec<(String, bool)>,
+}
+
+/// Which conflicted files a + marks resolved, and in which worktree, fixed when it's
+/// clicked, like `DiscardPlan`: checking them and the dialog both take a while.
+#[derive(Debug, Clone)]
+pub struct ResolvePlan {
+    worktree: PathBuf,
+    paths: Vec<String>,
 }
 
 /// A workspace scanned on its own thread (see `App::rescan`), and the
@@ -303,6 +323,10 @@ pub struct App {
     /// The error toasts, shown or still leaving (see `toast`).
     toasts: Toasts,
     commit_message: text_editor::Content,
+    /// The merge whose message was put in the commit box (its `MERGE_HEAD`), and the
+    /// box's text then: it's put there once per merge, so emptying the box sticks, and
+    /// taken out when the merge is over, unless it was edited (see `prefill_merge`).
+    merge_prefill: Option<(String, String)>,
     base_counts: Option<(String, (usize, usize))>,
     /// Set when the selected repo's base from the config doesn't resolve: Del. branch
     /// is then off. It's told in the toast; `reported_base_error` is the last one told,
@@ -407,6 +431,7 @@ impl App {
             diff_viewport_height: 0.0,
             toasts: Toasts::default(),
             commit_message: text_editor::Content::new(),
+            merge_prefill: None,
             base_counts: None,
             base_error: None,
             reported_base_error: None,
@@ -479,6 +504,20 @@ impl App {
             branch,
             changes: status.files.len(),
         })
+    }
+
+    /// Marks a plan's files resolved (stages them) in the worktree it was made for,
+    /// found by path, in order on the git thread. `Message::ActionDone` follows.
+    fn resolve(&self, plan: ResolvePlan) -> Task<Message> {
+        let worktree = match &self.workspace {
+            Ok(workspace) => workspace.find_worktree(&plan.worktree).cloned(),
+            Err(_) => None,
+        };
+        let Some(worktree) = worktree else {
+            return Task::none();
+        };
+        in_order(move || worktree.stage_paths(&plan.paths))
+            .map(|result| Message::ActionDone(or_crashed(result)))
     }
 
     /// Carries out a removal on the worktree it was planned for (found by path, not
@@ -741,8 +780,104 @@ impl App {
                 }
             }
             Message::Stage(path) => return self.act(move |worktree| worktree.stage(&path)),
+            Message::ResolveRequested(paths) => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                let Some(worktree) = self.selected_worktree().cloned() else {
+                    return Task::none();
+                };
+                let plan = ResolvePlan {
+                    worktree: worktree.path().to_path_buf(),
+                    paths,
+                };
+                // Read on a thread: each file is read from disk to look for markers.
+                let paths = plan.paths.clone();
+                return on_thread(move || worktree.files_with_conflicts(&paths))
+                    .map(move |result| Message::ResolveChecked(plan.clone(), or_crashed(result)));
+            }
+            Message::ResolveChecked(plan, Ok(unresolved)) if unresolved.is_empty() => {
+                return self.resolve(plan);
+            }
+            Message::ResolveChecked(plan, Ok(unresolved)) => {
+                // Another dialog opened while the files were read.
+                if self.dialog_open {
+                    return Task::none();
+                }
+                // The same OS dialog as discarding (see `DiscardRequested`).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Mark resolved")
+                    .set_description(resolve_question(&unresolved))
+                    .set_buttons(MessageButtons::YesNo);
+
+                self.dialog_open = true;
+                return Task::perform(dialog.show(), move |answer| {
+                    Message::ResolveAnswered(plan, answer == MessageDialogResult::Yes)
+                });
+            }
+            Message::ResolveChecked(_, Err(err)) => self.report(Err::<(), _>(err)),
+            Message::ResolveAnswered(plan, confirmed) => {
+                self.dialog_open = false;
+                if confirmed {
+                    return self.resolve(plan);
+                }
+            }
+            Message::AbortMergeRequested => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                let (Some(worktree), Some(Ok(status))) = (self.selected_worktree(), &self.status)
+                else {
+                    return Task::none();
+                };
+                let Some(merge) = &status.merge else {
+                    return Task::none();
+                };
+                // The same OS dialog as discarding (see `DiscardRequested`).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Abort merge")
+                    .set_description(format!(
+                        "Abort merging {}? Its changes, and the conflicts you've resolved, \
+                         will be lost.\n\n{WARNING}",
+                        merge.name
+                    ))
+                    .set_buttons(MessageButtons::YesNo);
+
+                // For this worktree, whichever is selected by the time it's answered.
+                let worktree = worktree.path().to_path_buf();
+                self.dialog_open = true;
+                return Task::perform(dialog.show(), move |answer| {
+                    Message::AbortMergeAnswered(worktree, answer == MessageDialogResult::Yes)
+                });
+            }
+            Message::AbortMergeAnswered(worktree, confirmed) => {
+                self.dialog_open = false;
+                let worktree = match &self.workspace {
+                    Ok(workspace) if confirmed => workspace.find_worktree(&worktree).cloned(),
+                    _ => None,
+                };
+                if let Some(worktree) = worktree {
+                    return in_order(move || worktree.abort_merge())
+                        .map(|result| Message::ActionDone(or_crashed(result)));
+                }
+            }
             Message::Unstage(path) => return self.act(move |worktree| worktree.unstage(&path)),
-            Message::StageAll => return self.act(Worktree::stage_all),
+            Message::StageAll => {
+                // The Changes group's files as listed now, and not the merge changes:
+                // `git add -A` would mark those resolved too (see `stage_paths`).
+                let Some(Ok(status)) = &self.status else {
+                    return Task::none();
+                };
+                let paths: Vec<String> = status
+                    .files
+                    .iter()
+                    .filter(|file| file.unstaged.is_some())
+                    .map(|file| file.path.clone())
+                    .collect();
+                return self.act(move |worktree| worktree.stage_paths(&paths));
+            }
             Message::UnstageAll => return self.act(Worktree::unstage_all),
             Message::CommitMessageEdited(action) => {
                 self.commit_message.perform(action);
@@ -1253,7 +1388,7 @@ impl App {
             let base_is_configured = configured_base.is_some();
             let base = configured_base.or_else(|| repo.and_then(|repo| repo.default_base()));
             LoadedStatus {
-                status: worktree.status(),
+                status: worktree.status_with_merge(),
                 base: base.map(|base| {
                     let counts = worktree.ahead_behind(&base);
                     (base, counts)
@@ -1267,6 +1402,7 @@ impl App {
     /// Shows a status `load_status` read.
     fn apply_status(&mut self, loaded: LoadedStatus) {
         self.status = Some(loaded.status);
+        self.prefill_merge();
 
         // Keep the selected row's sidebar badges in sync with what was just loaded,
         // so stage/unstage/commit update the pill without a full rescan.
@@ -1307,6 +1443,46 @@ impl App {
         }
     }
 
+    /// Puts a merge's message (git's "Merge branch …") in the empty commit box, as VS
+    /// Code does, once per merge. When the selected worktree has no merge any more (it
+    /// was committed or aborted, or another worktree was selected), a message put there
+    /// that wasn't edited is taken out again.
+    fn prefill_merge(&mut self) {
+        let Some(Ok(status)) = &self.status else {
+            return;
+        };
+        match &status.merge {
+            Some(merge) => {
+                let done = self
+                    .merge_prefill
+                    .as_ref()
+                    .is_some_and(|(head, _)| *head == merge.head);
+                let text = self.commit_message.text();
+                // Another merge's message, unedited (another worktree mid-merge was
+                // selected): this one's takes its place.
+                let other_merge = self
+                    .merge_prefill
+                    .as_ref()
+                    .is_some_and(|(_, prefilled)| *prefilled == text);
+                let empty = text.trim().is_empty() || other_merge;
+                if !done && empty && !merge.message.is_empty() {
+                    self.commit_message = text_editor::Content::with_text(&merge.message);
+                    // As the box reads it back, which may differ from what was put in
+                    // (a trailing newline).
+                    let text = self.commit_message.text();
+                    self.merge_prefill = Some((merge.head.clone(), text));
+                }
+            }
+            None => {
+                if let Some((_, text)) = self.merge_prefill.take()
+                    && self.commit_message.text() == text
+                {
+                    self.commit_message = text_editor::Content::new();
+                }
+            }
+        }
+    }
+
     /// Runs a git action that changes the selected worktree (stage, unstage...) in
     /// order on the git thread (see `in_order`). `Message::ActionDone` follows.
     fn act(
@@ -1336,6 +1512,9 @@ impl App {
         };
 
         let entry = status.files.iter().find(|file| file.path == *path);
+        let conflicted = entry
+            .and_then(|file| file.conflict)
+            .map(|_| DiffSource::Conflicted);
         let staged = entry
             .and_then(|file| file.staged)
             .map(|_| DiffSource::Staged);
@@ -1343,9 +1522,12 @@ impl App {
             ChangeKind::Untracked => DiffSource::Untracked,
             _ => DiffSource::Unstaged,
         });
+        // A conflicted file has no other side, and once it's resolved it's on the staged
+        // side (or none, if it ended up as it was).
         let new_source = match source {
-            DiffSource::Staged => staged.or(unstaged),
-            DiffSource::Unstaged | DiffSource::Untracked => unstaged.or(staged),
+            DiffSource::Conflicted => conflicted.or(staged).or(unstaged),
+            DiffSource::Staged => staged.or(unstaged).or(conflicted),
+            DiffSource::Unstaged | DiffSource::Untracked => unstaged.or(staged).or(conflicted),
         };
 
         match new_source {
@@ -1487,6 +1669,17 @@ fn fetched_message(repos: usize) -> Option<String> {
         0 => None,
         1 => Some("Fetched 1 repo.".to_string()),
         count => Some(format!("Fetched all {count} repos.")),
+    }
+}
+
+/// Asks before marking files resolved that still have conflicts in them, like VS Code.
+fn resolve_question(unresolved: &[String]) -> String {
+    match unresolved {
+        [path] => format!("{path} still has merge conflicts in it. Mark it resolved anyway?"),
+        files => format!(
+            "{} files still have merge conflicts in them. Mark them resolved anyway?",
+            files.len()
+        ),
     }
 }
 

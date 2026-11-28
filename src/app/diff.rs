@@ -26,9 +26,10 @@ use iced_palace::widget::ellipsized_text;
 use super::changes::sized_icon_button;
 use super::sticky::sticky;
 use super::{App, Message, empty_state, on_thread};
-use crate::git::{Diff, DiffLine, DiffSource};
+use crate::git::{Conflict, ConflictPart, Diff, DiffLine, DiffSource};
 use crate::highlight::{self, Flavor, LineColors};
 use crate::theme::icons::{self, icon};
+use crate::theme::palette::RowTint;
 use crate::theme::{self, Colors, fonts, icon_sizes, layouts, text_sizes};
 
 // Diff geometry, from the mockup: two 44px line-number columns padded 8 and 10 on the
@@ -92,7 +93,8 @@ pub(super) struct DiffView {
     runs: Vec<Run>,
     /// The lines of each change, in order. A change is a run of added and removed lines
     /// with no unchanged line in it, so an edited line (removed, then added) is one
-    /// change, as in VS Code. Hunks wouldn't do: the whole file is one.
+    /// change, as in VS Code. Hunks wouldn't do: the whole file is one. In a conflicted
+    /// file, each conflict is one change, from its `<<<<<<<` to its `>>>>>>>`.
     changes: Vec<Range<usize>>,
     /// The change last jumped to (an index into `changes`), and when: it flashes (see
     /// `flash_at`). A new version of the diff starts without one.
@@ -209,14 +211,43 @@ enum Kind {
     Context,
     Added,
     Removed,
+    /// A line inside a conflict: any part but `Merged`, which is `Context`.
+    Conflict(ConflictPart),
 }
 
 impl Kind {
     fn of(line: &DiffLine) -> Kind {
         match line {
-            DiffLine::Context { .. } => Kind::Context,
+            DiffLine::Context { .. }
+            | DiffLine::Conflicted {
+                part: ConflictPart::Merged,
+                ..
+            } => Kind::Context,
             DiffLine::Added { .. } => Kind::Added,
             DiffLine::Removed { .. } => Kind::Removed,
+            DiffLine::Conflicted { part, .. } => Kind::Conflict(*part),
+        }
+    }
+
+    /// Its tint, or `None` for an untinted line.
+    fn tint(self, c: &Colors) -> Option<RowTint> {
+        let rows = &c.conflict_rows;
+        match self {
+            Kind::Context | Kind::Conflict(ConflictPart::Separator | ConflictPart::Merged) => None,
+            Kind::Added => Some(RowTint {
+                code: c.added_tint,
+                gutter: c.added_gutter,
+            }),
+            Kind::Removed => Some(RowTint {
+                code: c.removed_tint,
+                gutter: c.removed_gutter,
+            }),
+            Kind::Conflict(ConflictPart::CurrentMarker) => Some(rows.current_marker),
+            Kind::Conflict(ConflictPart::Current) => Some(rows.current),
+            Kind::Conflict(ConflictPart::BaseMarker) => Some(rows.base_marker),
+            Kind::Conflict(ConflictPart::Base) => Some(rows.base),
+            Kind::Conflict(ConflictPart::Incoming) => Some(rows.incoming),
+            Kind::Conflict(ConflictPart::IncomingMarker) => Some(rows.incoming_marker),
         }
     }
 }
@@ -289,10 +320,26 @@ impl DiffView {
         self.highlighting != Highlighting::Done
     }
 
-    /// (added, removed) line counts, for the header's +N −N. `None` for a binary file:
-    /// it has no lines to count, and +0 −0 would read as "nothing changed".
-    pub(super) fn counts(&self) -> Option<(usize, usize)> {
-        (!self.binary).then_some((self.added, self.removed))
+    /// What the header says about it: its +N −N, or for a conflicted file how many
+    /// conflicts are left. `None` for a binary file: it has no lines to count, and +0 −0
+    /// would read as "nothing changed".
+    pub(super) fn summary(&self) -> Option<Summary> {
+        if self.binary {
+            return None;
+        }
+        Some(match self.source {
+            DiffSource::Conflicted => Summary::Conflicts(self.changes.len()),
+            _ => Summary::Lines {
+                added: self.added,
+                removed: self.removed,
+            },
+        })
+    }
+
+    /// Whether it has no lines at all (an empty file, or a conflicted one that's gone
+    /// from disk).
+    fn is_empty(&self) -> bool {
+        self.diff.lines.is_empty()
     }
 
     /// Whether it's a binary file, which has no lines to show.
@@ -448,9 +495,11 @@ fn changes(runs: &[Run]) -> Vec<Range<usize>> {
     let mut line = 0;
     for run in runs {
         let end = line + run.lines;
+        // A conflict right after another (no merged line between them) is still its own.
+        let starts_conflict = run.kind == Kind::Conflict(ConflictPart::CurrentMarker);
         if run.kind != Kind::Context {
             match changes.last_mut() {
-                Some(change) if change.end == line => change.end = end,
+                Some(change) if change.end == line && !starts_conflict => change.end = end,
                 _ => changes.push(line..end),
             }
         }
@@ -472,7 +521,9 @@ impl App {
     pub(super) fn diff_panel(&self) -> Element<'_, Message> {
         let c = &self.colors;
         let Some((path, source)) = &self.selected_file else {
-            let clean = matches!(&self.status, Some(Ok(status)) if status.files.is_empty());
+            // A merge left to commit isn't "everything is committed".
+            let clean = matches!(&self.status,
+                Some(Ok(status)) if status.files.is_empty() && status.merge.is_none());
             return match (&self.status, clean) {
                 (None, _) => space().into(),
                 (Some(_), true) => {
@@ -501,7 +552,7 @@ impl App {
                 }
             });
 
-        let (counts, body) = match (&self.diff, self.diff_loading_for()) {
+        let (summary, body) = match (&self.diff, self.diff_loading_for()) {
             (Some(Err(err)), _) => {
                 return empty_state(err.to_string(), c.danger).center(Fill).into();
             }
@@ -512,17 +563,35 @@ impl App {
                     .center(Fill)
                     .into(),
             ),
+            // Deleted on both sides, say: there's no file to show, only to resolve.
+            (Some(Ok(diff)), None) if *source == DiffSource::Conflicted && diff.is_empty() => (
+                diff.summary(),
+                empty_state("No lines: the file is empty or not on disk", c.text_muted)
+                    .center(Fill)
+                    .into(),
+            ),
             (Some(Ok(diff)), None) => (
-                diff.counts(),
+                diff.summary(),
                 diff_body(c, diff, self.diff_scroll_y, self.now),
             ),
             // Highlighting: the counts are known. Still being read: they're not.
-            (Some(Ok(diff)), Some(elapsed)) => (diff.counts(), loading(c, elapsed)),
+            (Some(Ok(diff)), Some(elapsed)) => (diff.summary(), loading(c, elapsed)),
             (None, elapsed) => (None, loading(c, elapsed.unwrap_or_default())),
         };
 
+        // What each side did to a conflicted file, unless both just edited it.
+        let note = match (source, &self.status) {
+            (DiffSource::Conflicted, Some(Ok(status))) => status
+                .files
+                .iter()
+                .find(|file| file.path == *path)
+                .and_then(|file| file.conflict)
+                .and_then(Conflict::describe),
+            _ => None,
+        };
+
         column![
-            diff_header(c, path, *source, counts, nav),
+            diff_header(c, path, *source, note, summary, nav),
             rule::horizontal(1).style(theme::divider(c)),
             body,
         ]
@@ -587,6 +656,18 @@ pub(super) fn change_shortcuts() -> Subscription<Message> {
         }
         _ => None,
     })
+}
+
+/// What the diff header says about the diff, right of the path (see
+/// `DiffView::summary`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Summary {
+    Lines {
+        added: usize,
+        removed: usize,
+    },
+    /// A conflicted file: how many conflicts are left in it.
+    Conflicts(usize),
 }
 
 /// Which of the header's previous / next change arrows can be clicked.
@@ -658,14 +739,16 @@ fn loading<'a>(c: &Colors, elapsed: Duration) -> Element<'a, Message> {
     .into()
 }
 
-/// `counts` is (added, removed), or `None` while the diff is still being read, and for
-/// a binary file (see `DiffView::counts`). `nav` says which change arrows can be
-/// clicked, or is `None` to leave them out.
+/// `note` says more about the file, after its tag (a conflicted file "Deleted by them").
+/// `summary` is `None` while the diff is still being read, and for a binary file (see
+/// `DiffView::summary`). `nav` says which change arrows can be clicked, or is `None` to
+/// leave them out.
 fn diff_header<'a>(
     c: &Colors,
     path: &'a str,
     source: DiffSource,
-    counts: Option<(usize, usize)>,
+    note: Option<&'static str>,
+    summary: Option<Summary>,
     nav: Option<ChangeNav>,
 ) -> Element<'a, Message> {
     // Tinted like the list's section it comes from: green for staged, yellow for changes.
@@ -673,6 +756,7 @@ fn diff_header<'a>(
         DiffSource::Staged => ("Staged", c.added, c.added_chip),
         DiffSource::Unstaged => ("Unstaged", c.modified, c.modified_chip),
         DiffSource::Untracked => ("Untracked", c.modified, c.modified_chip),
+        DiffSource::Conflicted => ("Conflicted", c.conflict, c.conflict_chip),
     };
 
     // Pushed piece by piece: a `None` child in `row!` would still take a gap.
@@ -683,22 +767,41 @@ fn diff_header<'a>(
         container(text(side).size(text_sizes::LABEL))
             .padding([1.0, 6.0])
             .style(theme::filled_tag(color, background)),
-        space().width(Fill),
     ]
     .spacing(10)
     .align_y(Center);
-    if let Some((added, removed)) = counts {
-        content = content
-            .push(
-                text(format!("+{added}"))
-                    .size(text_sizes::SMALL)
-                    .color(c.added),
-            )
-            .push(
-                text(format!("−{removed}"))
-                    .size(text_sizes::SMALL)
-                    .color(c.deleted),
-            );
+    if let Some(note) = note {
+        content = content.push(
+            text(note)
+                .size(text_sizes::SMALL)
+                .color(c.text_muted)
+                .wrapping(Wrapping::None),
+        );
+    }
+    content = content.push(space().width(Fill));
+    match summary {
+        Some(Summary::Lines { added, removed }) => {
+            content = content
+                .push(
+                    text(format!("+{added}"))
+                        .size(text_sizes::SMALL)
+                        .color(c.added),
+                )
+                .push(
+                    text(format!("−{removed}"))
+                        .size(text_sizes::SMALL)
+                        .color(c.deleted),
+                );
+        }
+        Some(Summary::Conflicts(count)) => {
+            let (label, color) = match count {
+                0 => ("No conflicts left".to_string(), c.text_muted),
+                1 => ("1 conflict".to_string(), c.conflict),
+                count => (format!("{count} conflicts"), c.conflict),
+            };
+            content = content.push(text(label).size(text_sizes::SMALL).color(color));
+        }
+        None => {}
     }
     if let Some(nav) = nav {
         // An arrow with nowhere to go has no `on_press`, so it's drawn disabled.
@@ -897,11 +1000,7 @@ fn gutter_chunk<'a>(c: &Colors, chunk: &'a Chunk) -> Element<'a, Message> {
 /// One run's stretch of the gutter background. It's opaque even for unchanged lines,
 /// since the sticky gutter covers code scrolled under it.
 fn gutter_run<'a>(c: &Colors, run: &Run) -> Element<'a, Message> {
-    let background = match run.kind {
-        Kind::Context => c.background,
-        Kind::Added => c.added_gutter,
-        Kind::Removed => c.removed_gutter,
-    };
+    let background = run.kind.tint(c).map_or(c.background, |tint| tint.gutter);
 
     container(space())
         .width(GUTTER_WIDTH)
@@ -912,11 +1011,10 @@ fn gutter_run<'a>(c: &Colors, run: &Run) -> Element<'a, Message> {
 
 /// One run's tint behind the code.
 fn code_tint<'a>(c: &Colors, run: &Run, width: f32) -> Element<'a, Message> {
-    let tint = match run.kind {
-        Kind::Context => Color::TRANSPARENT,
-        Kind::Added => c.added_tint,
-        Kind::Removed => c.removed_tint,
-    };
+    let tint = run
+        .kind
+        .tint(c)
+        .map_or(Color::TRANSPARENT, |tint| tint.code);
 
     container(space())
         .width(width)
@@ -1114,6 +1212,52 @@ mod tests {
             lines,
             binary: false,
         }
+    }
+
+    #[test]
+    fn test_each_conflict_is_one_change() {
+        use ConflictPart::*;
+        // Two conflicts with a merged line between them, then a third right after the
+        // second, with nothing between.
+        let parts = [
+            Merged,
+            CurrentMarker,
+            Current,
+            Separator,
+            Incoming,
+            IncomingMarker,
+            Merged,
+            CurrentMarker,
+            Separator,
+            IncomingMarker,
+            CurrentMarker,
+            Current,
+            BaseMarker,
+            Base,
+            Separator,
+            IncomingMarker,
+        ];
+        let lines = parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| DiffLine::Conflicted {
+                new: index + 1,
+                text: String::new(),
+                part: *part,
+            })
+            .collect();
+        let diff = Diff {
+            lines,
+            binary: false,
+        };
+        let view = DiffView::new("x", DiffSource::Conflicted, diff);
+
+        assert_eq!(view.changes, vec![1..6, 7..10, 10..16]);
+        assert_eq!(view.summary(), Some(Summary::Conflicts(3)));
+        // Numbered once, as the file on disk; no signs.
+        assert!(view.chunks[0].old_numbers.trim().is_empty());
+        assert!(view.chunks[0].new_numbers.starts_with("1\n2\n3\n"));
+        assert!(view.chunks[0].plus_signs.trim().is_empty());
     }
 
     #[test]
@@ -1362,7 +1506,7 @@ mod tests {
 
         assert!(!view.is_loading());
         assert!(view.is_binary());
-        assert_eq!(view.counts(), None);
+        assert_eq!(view.summary(), None);
     }
 
     #[test]

@@ -116,11 +116,46 @@ impl Worktree {
             ),
             DiffSource::Unstaged => Diff::parse(&self.git.run(&["diff", WHOLE_FILE, "--", path])?),
             DiffSource::Untracked => Diff::from_new_file(&std::fs::read(self.path().join(path))?),
+            // git's own diff of a conflicted file is a combined diff (`diff --cc`) of
+            // both sides against the file; what's useful is the file itself, as VS Code
+            // opens it. Deleted on both sides, or by hand while resolving, it's empty.
+            DiffSource::Conflicted => match std::fs::read(self.path().join(path)) {
+                Ok(content) => Diff::from_conflicted_file(&content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Diff::from_conflicted_file(&[])
+                }
+                Err(err) => return Err(err.into()),
+            },
         })
     }
 
+    /// Which of these conflicted files still have a conflict in them (a `<<<<<<<`
+    /// marker), to ask before marking them resolved, like VS Code.
+    pub fn files_with_conflicts(&self, paths: &[String]) -> Result<Vec<String>, GitError> {
+        let mut unresolved = Vec::new();
+        for path in paths {
+            if self.diff(path, DiffSource::Conflicted)?.has_conflicts() {
+                unresolved.push(path.clone());
+            }
+        }
+        Ok(unresolved)
+    }
+
+    /// Stages a file. For a conflicted file, that marks it resolved, as it is on disk
+    /// (and if it's gone from disk, resolved as deleted).
     pub fn stage(&self, path: &str) -> Result<(), GitError> {
-        self.git.run(&["add", "--", path])?;
+        self.stage_paths(&[path.to_string()])
+    }
+
+    /// Stages exactly these files, deletions included. Not `git add -A`, which would
+    /// also mark every conflicted file resolved, markers and all.
+    pub fn stage_paths(&self, paths: &[String]) -> Result<(), GitError> {
+        // In batches, to stay well under the OS's command-line length limit.
+        for batch in paths.chunks(100) {
+            let mut args = vec!["add", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            self.git.run(&args)?;
+        }
         Ok(())
     }
 
@@ -152,12 +187,6 @@ impl Worktree {
             args.extend(batch.iter().map(|(path, _)| path.as_str()));
             self.git.run(&args)?;
         }
-        Ok(())
-    }
-
-    /// Stages everything, untracked files and deletions included (VS Code's "Stage All Changes").
-    pub fn stage_all(&self) -> Result<(), GitError> {
-        self.git.run(&["add", "-A"])?;
         Ok(())
     }
 

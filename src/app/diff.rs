@@ -217,6 +217,8 @@ impl Kind {
             DiffLine::Context { .. } => Kind::Context,
             DiffLine::Added { .. } => Kind::Added,
             DiffLine::Removed { .. } => Kind::Removed,
+            // Untinted for now; the conflicts get their own tints next.
+            DiffLine::Conflicted { .. } => Kind::Context,
         }
     }
 }
@@ -673,6 +675,7 @@ fn diff_header<'a>(
         DiffSource::Staged => ("Staged", c.added, c.added_chip),
         DiffSource::Unstaged => ("Unstaged", c.modified, c.modified_chip),
         DiffSource::Untracked => ("Untracked", c.modified, c.modified_chip),
+        DiffSource::Conflicted => ("Conflicted", c.conflict, c.conflict_chip),
     };
 
     // Pushed piece by piece: a `None` child in `row!` would still take a gap.

@@ -384,6 +384,10 @@ pub struct Colors {
     /// behind text in the color itself. Yellow for changes, green for staged ones.
     pub modified_chip: Color,
     pub added_chip: Color,
+    /// Merge conflicts: their `!` status letter and chips. Peach, since red already
+    /// means deleted.
+    pub conflict: Color,
+    pub conflict_chip: Color,
     /// Diff rows: the status color over the background.
     pub added_tint: Color,
     pub removed_tint: Color,
@@ -422,6 +426,7 @@ impl Colors {
         let red = named(Accent::Red);
         let green = named(Accent::Green);
         let yellow = named(Accent::Yellow);
+        let peach = named(Accent::Peach);
 
         Colors {
             light,
@@ -451,6 +456,8 @@ impl Colors {
             deleted: red.color(),
             modified_chip: yellow.alpha(CHIP_ALPHA),
             added_chip: green.alpha(CHIP_ALPHA),
+            conflict: peach.color(),
+            conflict_chip: peach.alpha(CHIP_ALPHA),
             added_tint: green.alpha(0.12),
             removed_tint: red.alpha(0.12),
             added_gutter: background.mix(green, 0.2).color(),
@@ -490,6 +497,8 @@ impl Colors {
             deleted: f(self.deleted),
             modified_chip: f(self.modified_chip),
             added_chip: f(self.added_chip),
+            conflict: f(self.conflict),
+            conflict_chip: f(self.conflict_chip),
             added_tint: f(self.added_tint),
             removed_tint: f(self.removed_tint),
             added_gutter: f(self.added_gutter),

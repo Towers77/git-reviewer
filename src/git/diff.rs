@@ -16,6 +16,14 @@ pub enum DiffLine {
         old: usize,
         text: String,
     },
+    /// A line of a conflicted file, as it is on disk, markers and all (see
+    /// `Diff::from_conflicted_file`). There's no old file to number it in: it's
+    /// numbered in the file itself, as the new side.
+    Conflicted {
+        new: usize,
+        text: String,
+        part: ConflictPart,
+    },
 }
 
 impl DiffLine {
@@ -24,7 +32,8 @@ impl DiffLine {
         match self {
             DiffLine::Context { text, .. }
             | DiffLine::Added { text, .. }
-            | DiffLine::Removed { text, .. } => text,
+            | DiffLine::Removed { text, .. }
+            | DiffLine::Conflicted { text, .. } => text,
         }
     }
 
@@ -32,15 +41,76 @@ impl DiffLine {
     pub fn old_number(&self) -> Option<usize> {
         match self {
             DiffLine::Context { old, .. } | DiffLine::Removed { old, .. } => Some(*old),
-            DiffLine::Added { .. } => None,
+            DiffLine::Added { .. } | DiffLine::Conflicted { .. } => None,
         }
     }
 
     /// The line's number in the new file, if it's in the new file (not a removed line).
     pub fn new_number(&self) -> Option<usize> {
         match self {
-            DiffLine::Context { new, .. } | DiffLine::Added { new, .. } => Some(*new),
+            DiffLine::Context { new, .. }
+            | DiffLine::Added { new, .. }
+            | DiffLine::Conflicted { new, .. } => Some(*new),
             DiffLine::Removed { .. } => None,
+        }
+    }
+}
+
+/// Where a line of a conflicted file is, by git's conflict markers. A conflict reads:
+///
+/// ```text
+/// <<<<<<< HEAD          CurrentMarker
+/// our lines             Current
+/// ||||||| base          BaseMarker  (only with merge.conflictStyle diff3 or zdiff3)
+/// the ancestor's lines  Base
+/// =======               Separator
+/// their lines           Incoming
+/// >>>>>>> theirs        IncomingMarker
+/// ```
+///
+/// "Current" and "Incoming" are VS Code's names for the two sides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConflictPart {
+    /// Outside any conflict: merged cleanly.
+    Merged,
+    CurrentMarker,
+    Current,
+    BaseMarker,
+    Base,
+    Separator,
+    Incoming,
+    IncomingMarker,
+}
+
+impl ConflictPart {
+    /// The part the line after a line of this part is in, unless that line is a marker.
+    fn following(self) -> ConflictPart {
+        match self {
+            ConflictPart::CurrentMarker => ConflictPart::Current,
+            ConflictPart::BaseMarker => ConflictPart::Base,
+            ConflictPart::Separator => ConflictPart::Incoming,
+            ConflictPart::IncomingMarker => ConflictPart::Merged,
+            part => part,
+        }
+    }
+
+    /// The part `line` is in, coming after a line in `previous`. A marker only counts
+    /// where it belongs (a `=======` outside a conflict is just text), as in git.
+    fn of(line: &str, previous: ConflictPart) -> ConflictPart {
+        let is_marker = |sign: char| {
+            let rest = line.trim_start_matches(sign);
+            // Exactly 7 signs, then the end or a space (git's default marker size).
+            line.len() - rest.len() == 7 && (rest.is_empty() || rest.starts_with(' '))
+        };
+        let inside = previous.following();
+        match inside {
+            ConflictPart::Merged if is_marker('<') => ConflictPart::CurrentMarker,
+            ConflictPart::Current if is_marker('|') => ConflictPart::BaseMarker,
+            ConflictPart::Current | ConflictPart::Base if line == "=======" => {
+                ConflictPart::Separator
+            }
+            ConflictPart::Incoming if is_marker('>') => ConflictPart::IncomingMarker,
+            inside => inside,
         }
     }
 }
@@ -50,6 +120,8 @@ pub enum DiffSource {
     Staged,
     Unstaged,
     Untracked,
+    /// A file with merge conflicts: shown as it is on disk, markers and all.
+    Conflicted,
 }
 
 /// A file's diff as the whole file, changes inline (like VS Code), not hunks: git is
@@ -78,13 +150,8 @@ impl Diff {
     /// the same whether tracked or not. Text that isn't valid UTF-8 (say, Latin-1) is
     /// shown with `�` for the bad bytes, as tracked files are (see `Git::run`).
     pub(super) fn from_new_file(content: &[u8]) -> Diff {
-        const BINARY_CHECK_BYTES: usize = 8000;
-        let head = &content[..content.len().min(BINARY_CHECK_BYTES)];
-        if head.contains(&0) {
-            return Diff {
-                lines: Vec::new(),
-                binary: true,
-            };
+        if is_binary(content) {
+            return Diff::binary();
         }
 
         let lines = String::from_utf8_lossy(content)
@@ -99,6 +166,56 @@ impl Diff {
         Diff {
             lines,
             binary: false,
+        }
+    }
+
+    /// A conflicted file, read straight from disk, each line marked with the part of a
+    /// conflict it's in (see `ConflictPart`). Binary and non-UTF-8 files are handled as
+    /// in `from_new_file`. A file that isn't there any more (deleted on both sides, or
+    /// by hand while resolving) has no lines.
+    pub(super) fn from_conflicted_file(content: &[u8]) -> Diff {
+        if is_binary(content) {
+            return Diff::binary();
+        }
+
+        let mut part = ConflictPart::Merged;
+        let lines = String::from_utf8_lossy(content)
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                part = ConflictPart::of(line, part);
+                DiffLine::Conflicted {
+                    new: i + 1,
+                    text: line.to_string(),
+                    part,
+                }
+            })
+            .collect();
+
+        Diff {
+            lines,
+            binary: false,
+        }
+    }
+
+    /// Whether it's a conflicted file that still has a conflict in it: a `<<<<<<<`
+    /// marker that opens one.
+    pub fn has_conflicts(&self) -> bool {
+        self.lines.iter().any(|line| {
+            matches!(
+                line,
+                DiffLine::Conflicted {
+                    part: ConflictPart::CurrentMarker,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn binary() -> Diff {
+        Diff {
+            lines: Vec::new(),
+            binary: true,
         }
     }
 
@@ -180,6 +297,13 @@ impl Diff {
 
         Some((old_start, new_start))
     }
+}
+
+/// git's rule for a file read from disk: binary if there's a NUL byte in its first 8000
+/// bytes.
+fn is_binary(content: &[u8]) -> bool {
+    const BINARY_CHECK_BYTES: usize = 8000;
+    content[..content.len().min(BINARY_CHECK_BYTES)].contains(&0)
 }
 
 #[cfg(test)]
@@ -343,6 +467,68 @@ Binary files a/logo.png and b/logo.png differ
         let diff = Diff::parse(output);
         assert!(diff.binary);
         assert!(diff.lines.is_empty());
+    }
+
+    fn parts(diff: &Diff) -> Vec<ConflictPart> {
+        diff.lines
+            .iter()
+            .map(|line| match line {
+                DiffLine::Conflicted { part, .. } => *part,
+                other => panic!("not a conflicted line: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_conflicted_file_parts() {
+        use ConflictPart::*;
+        // Two conflicts, the second with the common ancestor's lines (diff3 style).
+        let content = b"a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nb\n\
+                        <<<<<<< HEAD\nours 2\n||||||| base\nancestor\n=======\n>>>>>>> feature\n";
+        let diff = Diff::from_conflicted_file(content);
+
+        assert_eq!(
+            parts(&diff),
+            [
+                Merged,
+                CurrentMarker,
+                Current,
+                Separator,
+                Incoming,
+                IncomingMarker,
+                Merged,
+                CurrentMarker,
+                Current,
+                BaseMarker,
+                Base,
+                Separator,
+                IncomingMarker,
+            ]
+        );
+        assert_eq!(diff.lines[2].new_number(), Some(3));
+        assert_eq!(diff.lines[2].old_number(), None);
+        assert_eq!(diff.lines[2].text(), "ours");
+        assert!(diff.has_conflicts());
+    }
+
+    #[test]
+    fn test_markers_only_count_where_they_belong() {
+        use ConflictPart::*;
+        // A Markdown heading underline and a lone `>>>>>>>` outside a conflict are text,
+        // so is an 8-sign line, and a marker needs a space before its label.
+        let content = b"Title\n=======\n>>>>>>> x\n<<<<<<<< eight\n<<<<<<<x\n";
+        let diff = Diff::from_conflicted_file(content);
+
+        assert_eq!(parts(&diff), [Merged; 5]);
+        assert!(!diff.has_conflicts());
+    }
+
+    #[test]
+    fn test_conflicted_binary_file() {
+        let diff = Diff::from_conflicted_file(b"\x89PNG\r\n\x1a\n\x00\x00");
+        assert!(diff.binary);
+        assert!(diff.lines.is_empty());
+        assert!(!diff.has_conflicts());
     }
 
     #[test]

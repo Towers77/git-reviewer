@@ -91,6 +91,12 @@ pub enum Message {
     /// The confirmation dialog closed; `true` if the user said yes.
     DiscardAnswered(DiscardPlan, bool),
     Stage(String),
+    /// A merge change's +, or its group's: mark these conflicted files resolved.
+    ResolveRequested(Vec<String>),
+    /// Which of them still have conflicts in them (see `Worktree::files_with_conflicts`).
+    ResolveChecked(ResolvePlan, Result<Vec<String>, GitError>),
+    /// The "still has conflicts" dialog closed; `true` if the user said yes.
+    ResolveAnswered(ResolvePlan, bool),
     Unstage(String),
     StageAll,
     UnstageAll,
@@ -159,6 +165,8 @@ pub enum OpenMenu {
 /// A list section that folds away when its header is clicked, like VS Code's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Section {
+    /// The conflicted files group ("MERGE CHANGES").
+    Merge,
     /// The staged files group.
     Staged,
     /// The unstaged files group ("CHANGES").
@@ -209,6 +217,14 @@ pub struct DiscardPlan {
     worktree: PathBuf,
     /// `(path, is_untracked)`, as listed when the button was clicked.
     files: Vec<(String, bool)>,
+}
+
+/// Which conflicted files a + marks resolved, and in which worktree, fixed when it's
+/// clicked, like `DiscardPlan`: checking them and the dialog both take a while.
+#[derive(Debug, Clone)]
+pub struct ResolvePlan {
+    worktree: PathBuf,
+    paths: Vec<String>,
 }
 
 /// A workspace scanned on its own thread (see `App::rescan`), and the
@@ -481,6 +497,20 @@ impl App {
         })
     }
 
+    /// Marks a plan's files resolved (stages them) in the worktree it was made for,
+    /// found by path, in order on the git thread. `Message::ActionDone` follows.
+    fn resolve(&self, plan: ResolvePlan) -> Task<Message> {
+        let worktree = match &self.workspace {
+            Ok(workspace) => workspace.find_worktree(&plan.worktree).cloned(),
+            Err(_) => None,
+        };
+        let Some(worktree) = worktree else {
+            return Task::none();
+        };
+        in_order(move || worktree.stage_paths(&plan.paths))
+            .map(|result| Message::ActionDone(or_crashed(result)))
+    }
+
     /// Carries out a removal on the worktree it was planned for (found by path, not
     /// whichever is selected now), in order on the git thread (see `in_order`): deleting
     /// a big worktree's files takes a while. `force` lets git throw away the worktree's
@@ -741,8 +771,64 @@ impl App {
                 }
             }
             Message::Stage(path) => return self.act(move |worktree| worktree.stage(&path)),
+            Message::ResolveRequested(paths) => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                let Some(worktree) = self.selected_worktree().cloned() else {
+                    return Task::none();
+                };
+                let plan = ResolvePlan {
+                    worktree: worktree.path().to_path_buf(),
+                    paths,
+                };
+                // Read on a thread: each file is read from disk to look for markers.
+                let paths = plan.paths.clone();
+                return on_thread(move || worktree.files_with_conflicts(&paths))
+                    .map(move |result| Message::ResolveChecked(plan.clone(), or_crashed(result)));
+            }
+            Message::ResolveChecked(plan, Ok(unresolved)) if unresolved.is_empty() => {
+                return self.resolve(plan);
+            }
+            Message::ResolveChecked(plan, Ok(unresolved)) => {
+                // Another dialog opened while the files were read.
+                if self.dialog_open {
+                    return Task::none();
+                }
+                // The same OS dialog as discarding (see `DiscardRequested`).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Mark resolved")
+                    .set_description(resolve_question(&unresolved))
+                    .set_buttons(MessageButtons::YesNo);
+
+                self.dialog_open = true;
+                return Task::perform(dialog.show(), move |answer| {
+                    Message::ResolveAnswered(plan, answer == MessageDialogResult::Yes)
+                });
+            }
+            Message::ResolveChecked(_, Err(err)) => self.report(Err::<(), _>(err)),
+            Message::ResolveAnswered(plan, confirmed) => {
+                self.dialog_open = false;
+                if confirmed {
+                    return self.resolve(plan);
+                }
+            }
             Message::Unstage(path) => return self.act(move |worktree| worktree.unstage(&path)),
-            Message::StageAll => return self.act(Worktree::stage_all),
+            Message::StageAll => {
+                // The Changes group's files as listed now, and not the merge changes:
+                // `git add -A` would mark those resolved too (see `stage_paths`).
+                let Some(Ok(status)) = &self.status else {
+                    return Task::none();
+                };
+                let paths: Vec<String> = status
+                    .files
+                    .iter()
+                    .filter(|file| file.unstaged.is_some())
+                    .map(|file| file.path.clone())
+                    .collect();
+                return self.act(move |worktree| worktree.stage_paths(&paths));
+            }
             Message::UnstageAll => return self.act(Worktree::unstage_all),
             Message::CommitMessageEdited(action) => {
                 self.commit_message.perform(action);
@@ -1336,6 +1422,9 @@ impl App {
         };
 
         let entry = status.files.iter().find(|file| file.path == *path);
+        let conflicted = entry
+            .and_then(|file| file.conflict)
+            .map(|_| DiffSource::Conflicted);
         let staged = entry
             .and_then(|file| file.staged)
             .map(|_| DiffSource::Staged);
@@ -1343,9 +1432,12 @@ impl App {
             ChangeKind::Untracked => DiffSource::Untracked,
             _ => DiffSource::Unstaged,
         });
+        // A conflicted file has no other side, and once it's resolved it's on the staged
+        // side (or none, if it ended up as it was).
         let new_source = match source {
-            DiffSource::Staged => staged.or(unstaged),
-            DiffSource::Unstaged | DiffSource::Untracked => unstaged.or(staged),
+            DiffSource::Conflicted => conflicted.or(staged).or(unstaged),
+            DiffSource::Staged => staged.or(unstaged).or(conflicted),
+            DiffSource::Unstaged | DiffSource::Untracked => unstaged.or(staged).or(conflicted),
         };
 
         match new_source {
@@ -1487,6 +1579,17 @@ fn fetched_message(repos: usize) -> Option<String> {
         0 => None,
         1 => Some("Fetched 1 repo.".to_string()),
         count => Some(format!("Fetched all {count} repos.")),
+    }
+}
+
+/// Asks before marking files resolved that still have conflicts in them, like VS Code.
+fn resolve_question(unresolved: &[String]) -> String {
+    match unresolved {
+        [path] => format!("{path} still has merge conflicts in it. Mark it resolved anyway?"),
+        files => format!(
+            "{} files still have merge conflicts in them. Mark them resolved anyway?",
+            files.len()
+        ),
     }
 }
 

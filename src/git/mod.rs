@@ -4,9 +4,9 @@ mod status;
 mod workspace;
 mod worktree;
 
-pub use diff::{Diff, DiffLine, DiffSource};
+pub use diff::{ConflictPart, Diff, DiffLine, DiffSource};
 pub use repo::Repo;
-pub use status::{ChangeKind, FileEntry, Status};
+pub use status::{ChangeKind, Conflict, FileEntry, Status};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,

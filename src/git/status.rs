@@ -63,6 +63,20 @@ impl Conflict {
             _ => None,
         }
     }
+
+    /// What each side did to the file, for the diff header, unless both edited it (the
+    /// usual conflict, which says nothing more).
+    pub fn describe(self) -> Option<&'static str> {
+        match self {
+            Conflict::BothModified => None,
+            Conflict::BothAdded => Some("Added on both sides"),
+            Conflict::BothDeleted => Some("Deleted on both sides"),
+            Conflict::AddedByUs => Some("Added by us"),
+            Conflict::AddedByThem => Some("Added by them"),
+            Conflict::DeletedByUs => Some("Deleted by us"),
+            Conflict::DeletedByThem => Some("Deleted by them"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

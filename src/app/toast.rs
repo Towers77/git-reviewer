@@ -256,7 +256,7 @@ impl Toasts {
         }
 
         let stack = keyed_column(self.list.iter().map(|toast| {
-            // 0 gone, 1 shown, a little past 1 at the overshoot (or below 0 leaving).
+            // 0 gone, 1 shown.
             let shown = toast.shown.interpolate(0.0, 1.0, now);
             let opacity = shown.clamp(0.0, 1.0);
             // Below its place by `SHIFT` when gone: it rises from there and sinks back.

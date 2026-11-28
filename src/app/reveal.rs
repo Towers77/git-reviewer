@@ -10,9 +10,9 @@ use iced::{Color, Element, Event, Length, Rectangle, Size, Theme, Vector, mouse}
 
 use super::Message;
 
-/// `content`, `shown` of the way open: 0 is folded away (no height), 1 is all of it,
-/// and a little past 1 (the easing's overshoot) is a little taller, with room under
-/// it. It's laid out whole and cut to that height, then faded in the same measure by
+/// `content`, `shown` of the way open: 0 is folded away (no height), 1 is all of it
+/// (more would be taller, with room under it). It's laid out whole and cut to that
+/// height, then faded in the same measure by
 /// drawing `background` over it, see-through by as much as it's shown: the panel
 /// under the list, so that's the same as fading the list itself.
 pub(super) fn reveal<'a>(

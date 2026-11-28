@@ -1719,8 +1719,8 @@ impl App {
         !self.collapsed.contains(section)
     }
 
-    /// How far open `section` is drawn now: 0 folded away, 1 open, and in between (or
-    /// a little past either end, the easing's overshoot) while it folds.
+    /// How far open `section` is drawn now: 0 folded away, 1 open, and in between while
+    /// it folds.
     fn fold(&self, section: &Section) -> f32 {
         match self.folds.get(section) {
             Some(animation) => animation.interpolate(0.0, 1.0, self.now),

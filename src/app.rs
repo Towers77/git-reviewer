@@ -97,6 +97,10 @@ pub enum Message {
     ResolveChecked(ResolvePlan, Result<Vec<String>, GitError>),
     /// The "still has conflicts" dialog closed; `true` if the user said yes.
     ResolveAnswered(ResolvePlan, bool),
+    /// The changes header's Abort button: ask, then abort the merge in progress.
+    AbortMergeRequested,
+    /// The Abort dialog closed, for that worktree's merge; `true` if the user said yes.
+    AbortMergeAnswered(PathBuf, bool),
     Unstage(String),
     StageAll,
     UnstageAll,
@@ -319,6 +323,10 @@ pub struct App {
     /// The error toasts, shown or still leaving (see `toast`).
     toasts: Toasts,
     commit_message: text_editor::Content,
+    /// The merge whose message was put in the commit box (its `MERGE_HEAD`), and the
+    /// box's text then: it's put there once per merge, so emptying the box sticks, and
+    /// taken out when the merge is over, unless it was edited (see `prefill_merge`).
+    merge_prefill: Option<(String, String)>,
     base_counts: Option<(String, (usize, usize))>,
     /// Set when the selected repo's base from the config doesn't resolve: Del. branch
     /// is then off. It's told in the toast; `reported_base_error` is the last one told,
@@ -423,6 +431,7 @@ impl App {
             diff_viewport_height: 0.0,
             toasts: Toasts::default(),
             commit_message: text_editor::Content::new(),
+            merge_prefill: None,
             base_counts: None,
             base_error: None,
             reported_base_error: None,
@@ -812,6 +821,46 @@ impl App {
                 self.dialog_open = false;
                 if confirmed {
                     return self.resolve(plan);
+                }
+            }
+            Message::AbortMergeRequested => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                let (Some(worktree), Some(Ok(status))) = (self.selected_worktree(), &self.status)
+                else {
+                    return Task::none();
+                };
+                let Some(merge) = &status.merge else {
+                    return Task::none();
+                };
+                // The same OS dialog as discarding (see `DiscardRequested`).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Abort merge")
+                    .set_description(format!(
+                        "Abort merging {}? Its changes, and the conflicts you've resolved, \
+                         will be lost.\n\n{WARNING}",
+                        merge.name
+                    ))
+                    .set_buttons(MessageButtons::YesNo);
+
+                // For this worktree, whichever is selected by the time it's answered.
+                let worktree = worktree.path().to_path_buf();
+                self.dialog_open = true;
+                return Task::perform(dialog.show(), move |answer| {
+                    Message::AbortMergeAnswered(worktree, answer == MessageDialogResult::Yes)
+                });
+            }
+            Message::AbortMergeAnswered(worktree, confirmed) => {
+                self.dialog_open = false;
+                let worktree = match &self.workspace {
+                    Ok(workspace) if confirmed => workspace.find_worktree(&worktree).cloned(),
+                    _ => None,
+                };
+                if let Some(worktree) = worktree {
+                    return in_order(move || worktree.abort_merge())
+                        .map(|result| Message::ActionDone(or_crashed(result)));
                 }
             }
             Message::Unstage(path) => return self.act(move |worktree| worktree.unstage(&path)),
@@ -1339,7 +1388,7 @@ impl App {
             let base_is_configured = configured_base.is_some();
             let base = configured_base.or_else(|| repo.and_then(|repo| repo.default_base()));
             LoadedStatus {
-                status: worktree.status(),
+                status: worktree.status_with_merge(),
                 base: base.map(|base| {
                     let counts = worktree.ahead_behind(&base);
                     (base, counts)
@@ -1353,6 +1402,7 @@ impl App {
     /// Shows a status `load_status` read.
     fn apply_status(&mut self, loaded: LoadedStatus) {
         self.status = Some(loaded.status);
+        self.prefill_merge();
 
         // Keep the selected row's sidebar badges in sync with what was just loaded,
         // so stage/unstage/commit update the pill without a full rescan.
@@ -1390,6 +1440,46 @@ impl App {
         {
             self.show_error(AppError::Message(problem.clone()));
             self.reported_base_error = Some(problem);
+        }
+    }
+
+    /// Puts a merge's message (git's "Merge branch …") in the empty commit box, as VS
+    /// Code does, once per merge. When the selected worktree has no merge any more (it
+    /// was committed or aborted, or another worktree was selected), a message put there
+    /// that wasn't edited is taken out again.
+    fn prefill_merge(&mut self) {
+        let Some(Ok(status)) = &self.status else {
+            return;
+        };
+        match &status.merge {
+            Some(merge) => {
+                let done = self
+                    .merge_prefill
+                    .as_ref()
+                    .is_some_and(|(head, _)| *head == merge.head);
+                let text = self.commit_message.text();
+                // Another merge's message, unedited (another worktree mid-merge was
+                // selected): this one's takes its place.
+                let other_merge = self
+                    .merge_prefill
+                    .as_ref()
+                    .is_some_and(|(_, prefilled)| *prefilled == text);
+                let empty = text.trim().is_empty() || other_merge;
+                if !done && empty && !merge.message.is_empty() {
+                    self.commit_message = text_editor::Content::with_text(&merge.message);
+                    // As the box reads it back, which may differ from what was put in
+                    // (a trailing newline).
+                    let text = self.commit_message.text();
+                    self.merge_prefill = Some((merge.head.clone(), text));
+                }
+            }
+            None => {
+                if let Some((_, text)) = self.merge_prefill.take()
+                    && self.commit_message.text() == text
+                {
+                    self.commit_message = text_editor::Content::new();
+                }
+            }
         }
     }
 

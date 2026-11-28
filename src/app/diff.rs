@@ -521,7 +521,9 @@ impl App {
     pub(super) fn diff_panel(&self) -> Element<'_, Message> {
         let c = &self.colors;
         let Some((path, source)) = &self.selected_file else {
-            let clean = matches!(&self.status, Some(Ok(status)) if status.files.is_empty());
+            // A merge left to commit isn't "everything is committed".
+            let clean = matches!(&self.status,
+                Some(Ok(status)) if status.files.is_empty() && status.merge.is_none());
             return match (&self.status, clean) {
                 (None, _) => space().into(),
                 (Some(_), true) => {

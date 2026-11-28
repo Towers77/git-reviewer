@@ -1,4 +1,7 @@
-use crate::git::{Diff, DiffSource, GitError, status::Status};
+use crate::git::{
+    Diff, DiffSource, GitError,
+    status::{Merge, Status},
+};
 
 use super::Git;
 use std::path::Path;
@@ -101,6 +104,52 @@ impl Worktree {
             "-z",
         ])?;
         Ok(Status::parse(&output))
+    }
+
+    /// `status`, plus the merge in progress, if any: for the selected worktree, whose
+    /// commit box and header show it. (The sidebar's statuses skip it: one more git
+    /// call per worktree on every rescan.)
+    pub fn status_with_merge(&self) -> Result<Status, GitError> {
+        let mut status = self.status()?;
+        status.merge = self.merge()?;
+        Ok(status)
+    }
+
+    /// The merge in progress, read from git's own files: there's one while `MERGE_HEAD`
+    /// exists. A worktree's are in its own folder inside the main `.git`, so git is
+    /// asked where they are; it gives a path relative to the worktree, or absolute.
+    fn merge(&self) -> Result<Option<Merge>, GitError> {
+        let output = self.git.run(&[
+            "rev-parse",
+            "--git-path",
+            "MERGE_HEAD",
+            "--git-path",
+            "MERGE_MSG",
+        ])?;
+        let mut paths = output.lines().map(|path| self.path().join(path));
+        let (Some(head_path), Some(message_path)) = (paths.next(), paths.next()) else {
+            return Err(GitError::CommandFailed(format!(
+                "Failed to read where the merge files are from: {output}"
+            )));
+        };
+
+        let head = match std::fs::read_to_string(head_path) {
+            Ok(head) => head,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let message = match std::fs::read_to_string(message_path) {
+            Ok(message) => message,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(Some(Merge::new(&head, &message)))
+    }
+
+    /// Stops the merge in progress and puts the worktree back as it was before it.
+    pub fn abort_merge(&self) -> Result<(), GitError> {
+        self.git.run(&["merge", "--abort"])?;
+        Ok(())
     }
 
     /// The file's diff as the whole file with the changes inline. git is asked for so

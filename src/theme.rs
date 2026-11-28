@@ -262,6 +262,8 @@ pub mod icons {
     /// The diff header's previous / next change buttons.
     pub const ARROW_UP: &[u8] = include_bytes!("../assets/icons/arrow-up.svg");
     pub const ARROW_DOWN: &[u8] = include_bytes!("../assets/icons/arrow-down.svg");
+    /// The changes header's "Merging …" line.
+    pub const GIT_MERGE: &[u8] = include_bytes!("../assets/icons/git-merge.svg");
 
     /// A foldable section's chevron: pointing right while it's folded away (`shown` 0),
     /// turning down as it opens (1), along with the fold's animation.

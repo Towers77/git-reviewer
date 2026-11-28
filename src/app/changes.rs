@@ -86,6 +86,29 @@ impl App {
                     .wrapping(Wrapping::None),
             );
         }
+        // A merge in progress: what's being merged in, and a way out of it.
+        if let Some(merge) = &status.merge {
+            let abort = button(text("Abort").size(text_sizes::SMALL).center())
+                .on_press(Message::AbortMergeRequested)
+                .padding([2.0, 10.0])
+                .style(theme::danger_button(c));
+            header = header.push(
+                row![
+                    icon(icons::GIT_MERGE, icon_sizes::ROW, c.conflict),
+                    container(
+                        ellipsized_text(format!("Merging {}", merge.name))
+                            .size(text_sizes::SMALL)
+                            .color(c.conflict)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Fill),
+                    abort,
+                ]
+                .spacing(6)
+                .align_y(Center)
+                .padding(Padding::ZERO.top(6.0)),
+            );
+        }
         header
             .padding(Padding::from([layouts::PANEL_PADDING_Y, layouts::PANEL_PADDING_X]).top(14.0))
             .into()
@@ -96,9 +119,13 @@ impl App {
         let staged_count = status.files.iter().filter(|f| f.staged.is_some()).count();
         let unstaged_count = status.files.iter().filter(|f| f.unstaged.is_some()).count();
         let conflicts = status.conflict_count();
+        let merging = status.merge.is_some();
         let counts = status.upstream.as_ref().and_then(|u| u.counts);
-        // git refuses to commit while any file is still conflicted.
-        let can_commit = staged_count > 0 && conflicts == 0 && !self.commit_message.is_empty();
+        // git refuses to commit while any file is still conflicted. A merge can be
+        // committed with nothing staged: resolved to exactly what was here before, it
+        // still records that the other branch was merged.
+        let can_commit =
+            (staged_count > 0 || merging) && conflicts == 0 && !self.commit_message.is_empty();
 
         // What the primary button shows and does, VS Code-style: Commit while there are
         // changes, then Sync while ahead/behind the upstream, Publish if there's none.
@@ -108,6 +135,12 @@ impl App {
             Some((RemoteOp::Sync, _)) => (Some(icons::SYNC), "Sync changes", None, None),
             Some((RemoteOp::Publish, _)) => (Some(icons::SYNC), "Publish", None, None),
             None if conflicts > 0 => (None, "Resolve conflicts to commit", None, None),
+            None if merging => (
+                Some(icons::CHECK),
+                "Commit merge",
+                None,
+                can_commit.then_some(Message::Commit),
+            ),
             None => match (staged_count, unstaged_count, counts) {
                 (1.., _, _) => (
                     Some(icons::CHECK),
@@ -188,9 +221,13 @@ impl App {
     fn file_list<'a>(&'a self, status: &'a Status) -> Element<'a, Message> {
         let c = &self.colors;
         if status.files.is_empty() {
-            return empty_state("No changes in this worktree", c.text_muted)
-                .center_x(Fill)
-                .into();
+            // Resolved to exactly what was here before: the merge still needs its commit.
+            let message = if status.merge.is_some() {
+                "No changes left. Commit the merge to finish it."
+            } else {
+                "No changes in this worktree"
+            };
+            return empty_state(message, c.text_muted).center_x(Fill).into();
         }
 
         // One group for the conflicted files, then one per side of the index, as in VS

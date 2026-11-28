@@ -79,6 +79,47 @@ impl Conflict {
     }
 }
 
+/// A merge in progress: git stopped before committing it, on conflicts (or with
+/// `--no-commit`), and will make the merge commit at the next commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merge {
+    /// The commit being merged in (`MERGE_HEAD`).
+    pub head: String,
+    /// What's being merged in, for "Merging …": the branch, tag or commit git's
+    /// message names, else the commit's short hash.
+    pub name: String,
+    /// git's message for the merge commit (`MERGE_MSG`), without its `#` comment lines
+    /// (the list of conflicts): a commit made with `-m` would keep them.
+    pub message: String,
+}
+
+impl Merge {
+    /// From `MERGE_HEAD`'s commit and `MERGE_MSG`'s text (empty if there's none).
+    pub(super) fn new(head: &str, merge_msg: &str) -> Merge {
+        let head = head.trim().to_string();
+        // "Merge branch 'feature' into main", "Merge remote-tracking branch
+        // 'origin/x'", "Merge tag 'v1.0'", "Merge commit 'abc123'"...
+        let name = merge_msg
+            .lines()
+            .next()
+            .and_then(|first| first.split('\'').nth(1))
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| head.chars().take(7).collect(), String::from);
+        let message = merge_msg
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        Merge {
+            head,
+            name,
+            message,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     pub name: String,
@@ -90,6 +131,9 @@ pub struct Status {
     pub branch: Option<String>,
     pub files: Vec<FileEntry>,
     pub upstream: Option<Upstream>,
+    /// The merge in progress. Only read for the selected worktree (see
+    /// `Worktree::status_with_merge`): `None` in the sidebar's statuses.
+    pub merge: Option<Merge>,
 }
 impl Status {
     /// Number of entries across the merge, staged and unstaged groups, like VS Code's
@@ -177,6 +221,7 @@ impl Status {
             branch,
             files,
             upstream,
+            merge: None,
         }
     }
 
@@ -376,6 +421,31 @@ mod tests {
         assert_eq!(status.files[0].conflict, None);
         assert_eq!(status.conflict_count(), 7);
         assert_eq!(status.change_count(), 8);
+    }
+
+    #[test]
+    fn test_merge_from_its_message() {
+        let merge_msg = "Merge branch 'demo/conflicts-theirs' into demo/conflicts\n\
+                         \n\
+                         # Conflicts:\n\
+                         #\tpoem.txt\n\
+                         #\tsrc/merge.rs\n";
+        let merge = Merge::new("625d1a627b0454ed7f0be871907a74a5cb28c648\n", merge_msg);
+
+        assert_eq!(merge.head, "625d1a627b0454ed7f0be871907a74a5cb28c648");
+        assert_eq!(merge.name, "demo/conflicts-theirs");
+        assert_eq!(
+            merge.message,
+            "Merge branch 'demo/conflicts-theirs' into demo/conflicts"
+        );
+
+        let remote = Merge::new("abc", "Merge remote-tracking branch 'origin/main'\n");
+        assert_eq!(remote.name, "origin/main");
+
+        // No message to read a name from: the commit's short hash.
+        let bare = Merge::new("625d1a627b0454ed\n", "");
+        assert_eq!(bare.name, "625d1a6");
+        assert_eq!(bare.message, "");
     }
 
     #[test]

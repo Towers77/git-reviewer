@@ -11,6 +11,7 @@ mod reveal;
 mod sidebar;
 mod slide;
 mod sticky;
+mod terminal;
 mod theme_menu;
 mod toast;
 mod watch;
@@ -28,6 +29,7 @@ use iced::widget::{
     Container, button, column, container, row, rule, space, stack, text, text_editor,
 };
 use iced::{Alignment::Center, Animation, Color, Element, Fill, Subscription, Task, Theme, window};
+use iced_term::TerminalView;
 use rfd::{MessageButtons, MessageDialogResult, MessageLevel};
 use std::time::{Duration, Instant};
 
@@ -155,6 +157,13 @@ pub enum Message {
     DividerReleased,
     /// The window's new width.
     WindowResized(f32),
+    /// Ctrl+`: open a shell in the selected worktree, or end the open one.
+    ToggleTerminal,
+    /// From the terminal widget: a key typed, a resize, the shell's output.
+    Terminal(iced_term::Event),
+    /// The ended shells' output streams have stopped: they can be dropped now (see
+    /// `App::end_terminal`).
+    TerminalsEnded,
 }
 
 /// A dropdown menu (see `popup`).
@@ -362,6 +371,13 @@ pub struct App {
     /// made from them. Both are rebuilt only when the theme changes.
     colors: Colors,
     iced_theme: Theme,
+    /// The shell open below the diff, if any (see `terminal`).
+    terminal: Option<iced_term::Terminal>,
+    /// Shells ended in this `update`, dropped by the next message (see
+    /// `App::end_terminal`).
+    ended_terminals: Vec<iced_term::Terminal>,
+    /// The id the last shell started was given (see `toggle_terminal`).
+    last_terminal_id: u64,
 }
 impl App {
     /// The root comes from the command line when one is given (and is then remembered
@@ -446,6 +462,9 @@ impl App {
             window_width: f32::INFINITY,
             iced_theme: theme::app_theme(&colors),
             colors,
+            terminal: None,
+            ended_terminals: Vec::new(),
+            last_terminal_id: 0,
         };
         for error in errors {
             app.show_error(error);
@@ -1121,6 +1140,9 @@ impl App {
                 self.save_state("the panel widths");
             }
             Message::WindowResized(width) => self.window_width = width,
+            Message::ToggleTerminal => return self.toggle_terminal(),
+            Message::Terminal(event) => return self.terminal_event(event),
+            Message::TerminalsEnded => self.ended_terminals.clear(),
         }
         Task::none()
     }
@@ -1196,9 +1218,14 @@ impl App {
         };
 
         let focus = toast::window_focus();
+        // Only the shown shell's: an ended one's must stop first (see `end_terminal`).
+        let terminal_output = match &self.terminal {
+            Some(terminal) => terminal.subscription().map(Message::Terminal),
+            None => Subscription::none(),
+        };
 
         let Ok(workspace) = &self.workspace else {
-            return Subscription::batch([window_width, drag, focus]);
+            return Subscription::batch([window_width, drag, focus, terminal_output]);
         };
 
         let mut paths: Vec<PathBuf> = workspace
@@ -1233,6 +1260,8 @@ impl App {
             drag,
             focus,
             diff::change_shortcuts(),
+            terminal::shortcut(),
+            terminal_output,
         ])
     }
 
@@ -1285,7 +1314,14 @@ impl App {
                             .height(Fill)
                             .style(theme::background(c.panel)),
                         rule::vertical(1).style(theme::divider(c)),
-                        container(self.diff_panel()).width(Fill).height(Fill),
+                        column![
+                            container(self.diff_panel()).width(Fill).height(Fill),
+                            self.terminal.as_ref().map(|terminal| {
+                                container(TerminalView::show(terminal).map(Message::Terminal))
+                                    .height(terminal::TEST_HEIGHT)
+                            }),
+                        ]
+                        .width(Fill),
                     ]
                     .height(Fill),
                     panels::handles(widths),

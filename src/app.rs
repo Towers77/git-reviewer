@@ -29,7 +29,6 @@ use iced::widget::{
     Container, button, column, container, row, rule, space, stack, text, text_editor,
 };
 use iced::{Alignment::Center, Animation, Color, Element, Fill, Subscription, Task, Theme, window};
-use iced_term::TerminalView;
 use rfd::{MessageButtons, MessageDialogResult, MessageLevel};
 use std::time::{Duration, Instant};
 
@@ -157,13 +156,18 @@ pub enum Message {
     DividerReleased,
     /// The window's new width.
     WindowResized(f32),
-    /// Ctrl+`: open a shell in the selected worktree, or end the open one.
+    /// The changes header's terminal button, or Ctrl+`: show the selected worktree's
+    /// terminal panel (starting its shell the first time), or hide it.
     ToggleTerminal,
+    /// The terminal panel's chevron: hide it; the shell runs on.
+    HideTerminal,
+    /// The terminal panel's ×: end the selected worktree's shell.
+    EndTerminal,
     /// From the terminal widget: a key typed, a resize, the shell's output.
     Terminal(iced_term::Event),
-    /// The ended shells' output streams have stopped: they can be dropped now (see
-    /// `App::end_terminal`).
-    TerminalsEnded,
+    /// An ended shell's output stream has stopped: its terminal, by id, can be dropped
+    /// now, which ends the shell if it's still running (see `App::end_terminal`).
+    TerminalEnded(u64),
 }
 
 /// A dropdown menu (see `popup`).
@@ -371,11 +375,17 @@ pub struct App {
     /// made from them. Both are rebuilt only when the theme changes.
     colors: Colors,
     iced_theme: Theme,
-    /// The shell open below the diff, if any (see `terminal`).
-    terminal: Option<iced_term::Terminal>,
-    /// Shells ended in this `update`, dropped by the next message (see
-    /// `App::end_terminal`).
+    /// The running shells, by worktree folder (see `terminal`).
+    shells: HashMap<PathBuf, terminal::Shell>,
+    /// The terminal panel's size, as last drawn (see `App::fit_shown_shell`); `None`
+    /// until a shell is first shown.
+    terminal_size: Option<iced::Size>,
+    /// Ended shells whose output streams may still run, each dropped by its
+    /// `Message::TerminalEnded` (see `App::end_terminal`).
     ended_terminals: Vec<iced_term::Terminal>,
+    /// Worktree removals waiting for the worktree's shell to be dropped (see `remove`),
+    /// by the shell's terminal id, with their `force`.
+    removals_after_shells: HashMap<u64, (RemovalPlan, bool)>,
     /// The id the last shell started was given (see `toggle_terminal`).
     last_terminal_id: u64,
 }
@@ -462,8 +472,10 @@ impl App {
             window_width: f32::INFINITY,
             iced_theme: theme::app_theme(&colors),
             colors,
-            terminal: None,
+            shells: HashMap::new(),
+            terminal_size: None,
             ended_terminals: Vec::new(),
+            removals_after_shells: HashMap::new(),
             last_terminal_id: 0,
         };
         for error in errors {
@@ -544,7 +556,23 @@ impl App {
     /// a big worktree's files takes a while. `force` lets git throw away the worktree's
     /// uncommitted changes; the branch is still deleted with `-d`, which refuses to lose
     /// commits. `Message::Removed` follows.
-    fn remove(&self, plan: RemovalPlan, force: bool) -> Task<Message> {
+    ///
+    /// The worktree's shell, if it has one, is ended first, and the removal waits until
+    /// it's dropped (`Message::TerminalEnded`, see `App::end_terminal`).
+    fn remove(&mut self, plan: RemovalPlan, force: bool) -> Task<Message> {
+        match self.shells.remove(&plan.worktree) {
+            Some(shell) => {
+                self.removals_after_shells
+                    .insert(shell.terminal.id, (plan, force));
+                self.end_terminal(shell.terminal)
+            }
+            None => self.start_removal(plan, force, false),
+        }
+    }
+
+    /// The removal itself (see `remove`). `shell_ended` says the worktree's shell was
+    /// just ended.
+    fn start_removal(&self, plan: RemovalPlan, force: bool, shell_ended: bool) -> Task<Message> {
         let repo = match &self.workspace {
             Ok(workspace) => workspace.find_repo(&plan.worktree).cloned(),
             Err(_) => None,
@@ -553,8 +581,14 @@ impl App {
             return Task::none();
         };
 
+        // On Windows, a program's current folder can't be deleted, and a shell takes a
+        // moment to exit once its terminal is dropped (see `terminal::SHELL_EXIT_WAIT`).
+        let wait_for_shell = cfg!(windows) && shell_ended;
         let worktree = plan.worktree.clone();
         in_order(move || {
+            if wait_for_shell {
+                thread::sleep(terminal::SHELL_EXIT_WAIT);
+            }
             repo.remove_worktree(&plan.worktree, force).and_then(|()| {
                 match (plan.removal, &plan.branch) {
                     (Removal::Branch, Some(branch)) => repo.delete_branch(branch),
@@ -578,7 +612,9 @@ impl App {
         }
 
         self.scan_now();
-        self.select_worktree(None)
+        // The old root's worktrees, shells and all, are gone from the app.
+        let ended = self.end_unlisted_shells();
+        Task::batch([ended, self.select_worktree(None)])
     }
 
     /// Selects a worktree, or none, and forgets what was shown of the previous one. Its
@@ -592,6 +628,8 @@ impl App {
         self.status = None;
         self.base_counts = None;
         self.base_error = None;
+        // Its shell, if its panel is shown, takes the place of the previous one's.
+        self.fit_shown_shell();
         self.load_status()
     }
 
@@ -694,6 +732,8 @@ impl App {
                                 self.menu = None;
                             }
                         }
+                        // Worktrees removed outside the app take their shells along.
+                        tasks.push(self.end_deleted_shells());
                         // The selected worktree may be gone (removed outside the app).
                         let task = if self.selected_worktree().is_none() {
                             self.select_worktree(None)
@@ -1074,6 +1114,8 @@ impl App {
                 if let Ok(workspace) = &mut self.workspace {
                     workspace.archive(&repo);
                 }
+                // Its worktrees' shells too: they're not listed any more.
+                let task = Task::batch([task, self.end_archived_shells(&repo)]);
                 self.invalidate_scans();
                 // Its row is gone, so its `on_exit` never comes: without this, the repo
                 // would come back from the Archived list showing its ⋯ button.
@@ -1141,8 +1183,20 @@ impl App {
             }
             Message::WindowResized(width) => self.window_width = width,
             Message::ToggleTerminal => return self.toggle_terminal(),
+            Message::HideTerminal => self.hide_terminal(),
+            Message::EndTerminal => {
+                if let Some(worktree) = self.selected_worktree_path.clone() {
+                    return self.end_shell(&worktree);
+                }
+            }
             Message::Terminal(event) => return self.terminal_event(event),
-            Message::TerminalsEnded => self.ended_terminals.clear(),
+            Message::TerminalEnded(id) => {
+                self.ended_terminals.retain(|terminal| terminal.id != id);
+                // Its shell is on its way out: a removal waiting on it can go.
+                if let Some((plan, force)) = self.removals_after_shells.remove(&id) {
+                    return self.start_removal(plan, force, true);
+                }
+            }
         }
         Task::none()
     }
@@ -1218,11 +1272,7 @@ impl App {
         };
 
         let focus = toast::window_focus();
-        // Only the shown shell's: an ended one's must stop first (see `end_terminal`).
-        let terminal_output = match &self.terminal {
-            Some(terminal) => terminal.subscription().map(Message::Terminal),
-            None => Subscription::none(),
-        };
+        let terminal_output = self.terminal_subscriptions();
 
         let Ok(workspace) = &self.workspace else {
             return Subscription::batch([window_width, drag, focus, terminal_output]);
@@ -1316,10 +1366,7 @@ impl App {
                         rule::vertical(1).style(theme::divider(c)),
                         column![
                             container(self.diff_panel()).width(Fill).height(Fill),
-                            self.terminal.as_ref().map(|terminal| {
-                                container(TerminalView::show(terminal).map(Message::Terminal))
-                                    .height(terminal::TEST_HEIGHT)
-                            }),
+                            self.terminal_panel(),
                         ]
                         .width(Fill),
                     ]

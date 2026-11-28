@@ -70,12 +70,23 @@ impl App {
         if let Some(repo) = repo {
             branch_line = branch_line.push(badge(c, repo.name(), self.repo_color(repo.path())));
         }
+        // The branch takes what's left, so a long one ellipsizes before the button.
         branch_line = branch_line.push(
-            ellipsized_text(branch)
-                .size(text_sizes::BRANCH)
-                .font(fonts::UI_SEMIBOLD)
-                .wrapping(Wrapping::None),
+            container(
+                ellipsized_text(branch)
+                    .size(text_sizes::BRANCH)
+                    .font(fonts::UI_SEMIBOLD)
+                    .wrapping(Wrapping::None),
+            )
+            .width(Fill),
         );
+        // The worktree's terminal, shown below the diff (see `terminal`).
+        branch_line = branch_line.push(icon_button(
+            c,
+            icons::TERMINAL,
+            Message::ToggleTerminal,
+            false,
+        ));
 
         let mut header = column![branch_line].spacing(4);
         if let Some(repo) = repo {

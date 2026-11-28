@@ -105,6 +105,8 @@ pub mod layouts {
     /// (other lines are measured: see `app::diff::code_width`).
     pub const DIFF_CHAR_WIDTH: f32 = 1200.0 / 1950.0 * super::text_sizes::SMALL;
     pub const DIFF_HEADER_HEIGHT: f32 = 48.0;
+    /// The terminal panel's bar (its name, hide and end), as tall as VS Code's.
+    pub const TERMINAL_BAR_HEIGHT: f32 = 35.0;
     // Error toast: a long message (e.g. a hook's output) scrolls inside it past this height.
     pub const TOAST_WIDTH: f32 = 420.0;
     pub const TOAST_MAX_HEIGHT: f32 = 240.0;
@@ -264,6 +266,10 @@ pub mod icons {
     pub const ARROW_DOWN: &[u8] = include_bytes!("../assets/icons/arrow-down.svg");
     /// The changes header's "Merging …" line.
     pub const GIT_MERGE: &[u8] = include_bytes!("../assets/icons/git-merge.svg");
+    /// The changes header's button that opens the worktree's terminal.
+    pub const TERMINAL: &[u8] = include_bytes!("../assets/icons/terminal.svg");
+    /// The terminal panel's hide button.
+    pub const CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
 
     /// A foldable section's chevron: pointing right while it's folded away (`shown` 0),
     /// turning down as it opens (1), along with the fold's animation.

@@ -4,8 +4,9 @@
 //! A worktree's shell starts the first time its panel is opened (the changes header's
 //! button, or Ctrl+`), and keeps running while another worktree is selected or its panel
 //! is hidden, so its history and running commands survive. Each worktree remembers
-//! whether its panel is shown. × ends the shell, as does `exit`; so does removing or
-//! archiving the worktree.
+//! whether its panel is shown; hidden, it's down to its bar at the bottom. × ends the
+//! shell, as does `exit`; so does removing or archiving the worktree. The panel's height
+//! is dragged by the divider over it (see `panels::TerminalHeight`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,18 +17,16 @@ use iced::keyboard::{
     key::{Code, Physical},
 };
 use iced::widget::{column, container, row, rule, space, text};
-use iced::{Alignment::Center, Element, Fill, Subscription, Task};
+use iced::{Alignment::Center, Animation, Element, Fill, Subscription, Task};
 use iced_term::actions::Action;
 use iced_term::settings::{BackendSettings, FontSettings, Settings};
 use iced_term::{BackendCommand, Terminal, TerminalView};
 
 use super::changes::icon_button;
-use super::{App, AppError, Message};
+use super::reveal::reveal_at_height;
+use super::{App, AppError, Message, panels};
 use crate::git::Workspace;
-use crate::theme::{self, fonts, icons, layouts, text_sizes};
-
-/// The panel's height until it can be dragged.
-pub(super) const TEST_HEIGHT: f32 = 300.0;
+use crate::theme::{self, fonts, icons, layouts, motion, text_sizes};
 
 /// How long removing a worktree waits on Windows after ending its shell: a folder that's
 /// a running program's current folder can't be deleted there, and the shell takes a
@@ -39,26 +38,50 @@ pub(super) struct Shell {
     pub(super) terminal: Terminal,
     /// What the panel's bar calls it: the program's name ("pwsh", "zsh").
     name: String,
-    /// Whether its panel is shown, while its worktree is selected.
-    shown: bool,
+    /// Whether its panel is shown in full, while its worktree is selected, rather than
+    /// just its bar (its `value`), and its opening and closing, like a folding section's.
+    shown: Animation<bool>,
+}
+
+impl Shell {
+    /// Whether its panel is shown in full (or opening), rather than just its bar.
+    fn is_shown(&self) -> bool {
+        self.shown.value()
+    }
+}
+
+/// The opening and closing of a terminal panel, starting `shown`: the same motion as a
+/// folding section's (see `App::fold`).
+fn fold(shown: bool) -> Animation<bool> {
+    Animation::new(shown)
+        .duration(motion::DURATION)
+        .easing(motion::EASING)
 }
 
 impl App {
-    /// The selected worktree's shell, while its panel is shown.
-    fn shown_shell(&self) -> Option<&Shell> {
-        let worktree = self.selected_worktree_path.as_ref()?;
-        self.shells.get(worktree).filter(|shell| shell.shown)
+    /// The selected worktree's shell, if it has one.
+    fn selected_shell(&self) -> Option<&Shell> {
+        self.shells.get(self.selected_worktree_path.as_ref()?)
     }
 
-    /// The header button and Ctrl+`: shows the selected worktree's panel, starting its
-    /// shell the first time, or hides it if it's shown.
+    /// Whether a terminal panel is opening or closing (`App::subscription` redraws it
+    /// every frame meanwhile).
+    pub(super) fn is_terminal_folding(&self) -> bool {
+        self.selected_shell()
+            .is_some_and(|shell| shell.shown.is_animating(self.now))
+    }
+
+    /// The header button, the bar's chevron and Ctrl+`: shows the selected worktree's
+    /// panel, starting its shell the first time, or hides it down to its bar.
     pub(super) fn toggle_terminal(&mut self) -> Task<Message> {
         let Some(worktree) = self.selected_worktree_path.clone() else {
             return Task::none();
         };
         if let Some(shell) = self.shells.get_mut(&worktree) {
-            shell.shown = !shell.shown;
-            if !shell.shown {
+            // From wherever it is: a click mid-fold turns it back from there.
+            let shown = !shell.is_shown();
+            shell.shown.go_mut(shown, self.now);
+            if !shown {
                 return Task::none();
             }
             // Shown again: it may have been drawn at another size meanwhile.
@@ -79,10 +102,11 @@ impl App {
         match Terminal::new(self.last_terminal_id, settings(program, args, &worktree)) {
             Ok(terminal) => {
                 let focus = TerminalView::focus(terminal.widget_id().clone());
+                // It opens from its bar, like any other time it's shown.
                 let shell = Shell {
                     terminal,
                     name,
-                    shown: true,
+                    shown: fold(false).go(true, self.now),
                 };
                 self.shells.insert(worktree, shell);
                 self.fit_shown_shell();
@@ -92,15 +116,6 @@ impl App {
                 self.show_error(AppError::Message(format!("Couldn't start a shell: {err}")));
                 Task::none()
             }
-        }
-    }
-
-    /// The panel bar's chevron: hides the selected worktree's panel; its shell runs on.
-    pub(super) fn hide_terminal(&mut self) {
-        if let Some(worktree) = &self.selected_worktree_path
-            && let Some(shell) = self.shells.get_mut(worktree)
-        {
-            shell.shown = false;
         }
     }
 
@@ -187,7 +202,7 @@ impl App {
         };
         if let Some(worktree) = &self.selected_worktree_path
             && let Some(shell) = self.shells.get_mut(worktree)
-            && shell.shown
+            && shell.is_shown()
         {
             let resize = BackendCommand::Resize(Some(size), None);
             shell
@@ -220,11 +235,25 @@ impl App {
         )
     }
 
-    /// The selected worktree's terminal panel, while it's shown: a bar (its name, hide,
-    /// end) over the shell.
+    /// The terminal panel's height as shown now (see `TerminalHeight::fitted`), while the
+    /// selected worktree's panel is shown in full, and not opening or closing.
+    fn terminal_height(&self) -> Option<f32> {
+        self.selected_shell()
+            .filter(|shell| shell.is_shown() && !shell.shown.is_animating(self.now))
+            .map(|_| self.state.terminal.fitted(self.window_height))
+    }
+
+    /// The selected worktree's terminal panel, while it has a shell: a bar (its name,
+    /// hide or show, end) over the shell, or just the bar while it's hidden.
     pub(super) fn terminal_panel(&self) -> Option<Element<'_, Message>> {
-        let shell = self.shown_shell()?;
+        let shell = self.selected_shell()?;
         let c = &self.colors;
+        // Down while shown, to hide it; up while hidden, to show it again.
+        let chevron = if shell.is_shown() {
+            icons::CHEVRON_DOWN
+        } else {
+            icons::CHEVRON_UP
+        };
         let bar = row![
             theme::label(c, "TERMINAL"),
             text("·").size(text_sizes::LABEL).color(c.text_muted),
@@ -232,24 +261,44 @@ impl App {
                 .size(text_sizes::LABEL)
                 .color(c.text_muted),
             space().width(Fill),
-            icon_button(c, icons::CHEVRON_DOWN, Message::HideTerminal, false),
+            icon_button(c, chevron, Message::ToggleTerminal, false),
             icon_button(c, icons::X, Message::EndTerminal, false),
         ]
         .spacing(6)
         .align_y(Center);
 
-        Some(
-            column![
-                rule::horizontal(1).style(theme::divider(c)),
-                container(bar)
-                    .height(layouts::TERMINAL_BAR_HEIGHT)
-                    .padding([0.0, layouts::PANEL_PADDING_X])
-                    .align_y(Center),
-                container(TerminalView::show(&shell.terminal).map(Message::Terminal))
-                    .height(TEST_HEIGHT),
-            ]
-            .into(),
-        )
+        let mut panel = column![
+            rule::horizontal(1).style(theme::divider(c)),
+            container(bar)
+                .height(layouts::TERMINAL_BAR_HEIGHT)
+                .padding([0.0, layouts::PANEL_PADDING_X])
+                .align_y(Center),
+        ];
+        // The shell, while it's shown or on its way in or out. It's laid out at its full
+        // height throughout and only cut shorter (see `reveal_at_height`): resized every
+        // frame instead, the shell would reflow its output all the way.
+        if shell.is_shown() || shell.shown.is_animating(self.now) {
+            let full = self.state.terminal.fitted(self.window_height)
+                - layouts::DIVIDER_WIDTH
+                - layouts::TERMINAL_BAR_HEIGHT;
+            let open = shell.shown.interpolate(0.0, 1.0, self.now);
+            panel = panel.push(reveal_at_height(
+                TerminalView::show(&shell.terminal).map(Message::Terminal),
+                full,
+                open,
+                c.background,
+            ));
+        }
+        Some(panel.into())
+    }
+
+    /// The grab area of the divider over the terminal, laid over the diff's column (see
+    /// `panels::terminal_handle`), while the terminal is shown in full; else nothing.
+    pub(super) fn terminal_handle(&self) -> Element<'_, Message> {
+        match self.terminal_height() {
+            Some(height) => panels::terminal_handle(height),
+            None => space().into(),
+        }
     }
 }
 

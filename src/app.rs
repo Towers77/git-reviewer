@@ -41,7 +41,7 @@ use crate::theme::palette::Accent;
 use crate::theme::{self, Colors, fonts, icon_sizes, layouts, motion, text_sizes};
 use diff::{ChangeStep, DiffView};
 use panels::Divider;
-pub use panels::{PanelWidths, min_window_width};
+pub use panels::{PanelWidths, TerminalHeight, min_window_width};
 use theme_menu::{ThemeDrafts, ThemeEdit};
 use toast::{Confirmation, Kind as ToastKind, Toasts, Topic};
 
@@ -151,16 +151,15 @@ pub enum Message {
     WindowFocused(bool),
     /// The mouse went down on a divider between panels.
     DividerGrabbed(Divider),
-    /// The cursor's x while a divider is dragged.
-    DividerDragged(f32),
+    /// Where the cursor is while a divider is dragged.
+    DividerDragged(iced::Point),
     DividerReleased,
-    /// The window's new width.
-    WindowResized(f32),
-    /// The changes header's terminal button, or Ctrl+`: show the selected worktree's
-    /// terminal panel (starting its shell the first time), or hide it.
+    /// The window's new size.
+    WindowResized(iced::Size),
+    /// The changes header's terminal button, the terminal bar's chevron, or Ctrl+`: show
+    /// the selected worktree's terminal panel (starting its shell the first time), or
+    /// hide it down to its bar; the shell runs on.
     ToggleTerminal,
-    /// The terminal panel's chevron: hide it; the shell runs on.
-    HideTerminal,
     /// The terminal panel's ×: end the selected worktree's shell.
     EndTerminal,
     /// From the terminal widget: a key typed, a resize, the shell's output.
@@ -363,14 +362,16 @@ pub struct App {
     /// What the theme menu's hex fields show: what's typed, which may not be a color
     /// yet. Set from the theme whenever the menu opens or a pick changes it.
     theme_drafts: ThemeDrafts,
-    /// What's remembered between runs in `state.toml`: the panel widths the user dragged
-    /// to (what's shown may be narrower: see `PanelWidths::fitted`).
+    /// What's remembered between runs in `state.toml`: the panel sizes the user dragged
+    /// to (what's shown may be smaller: see `PanelWidths::fitted` and
+    /// `TerminalHeight::fitted`).
     state: State,
     /// The divider being dragged, if any, and the panel widths when the drag started
     /// (every move is worked out from them: see `PanelWidths::dragged`).
     dragging: Option<(Divider, PanelWidths)>,
     /// Infinite until the window first reports its size, which it does when it opens.
     window_width: f32,
+    window_height: f32,
     /// Every color the UI draws with, worked out from `state.theme`, and iced's theme
     /// made from them. Both are rebuilt only when the theme changes.
     colors: Colors,
@@ -470,6 +471,7 @@ impl App {
             state,
             dragging: None,
             window_width: f32::INFINITY,
+            window_height: f32::INFINITY,
             iced_theme: theme::app_theme(&colors),
             colors,
             shells: HashMap::new(),
@@ -1171,19 +1173,28 @@ impl App {
             Message::DividerGrabbed(divider) => {
                 self.dragging = Some((divider, self.state.panels));
             }
-            Message::DividerDragged(x) => {
-                if let Some((divider, start)) = self.dragging {
-                    self.state.panels = start.dragged(divider, x, self.window_width);
+            Message::DividerDragged(cursor) => match self.dragging {
+                Some((Divider::Terminal, _)) => {
+                    self.state.terminal = TerminalHeight::dragged(cursor.y, self.window_height);
                 }
-            }
+                Some((divider, start)) => {
+                    self.state.panels = start.dragged(divider, cursor.x, self.window_width);
+                }
+                None => {}
+            },
             Message::DividerReleased => {
-                self.dragging = None;
                 // Saved once, when the drag ends, rather than on every move.
-                self.save_state("the panel widths");
+                let what = match self.dragging.take() {
+                    Some((Divider::Terminal, _)) => "the terminal's height",
+                    _ => "the panel widths",
+                };
+                self.save_state(what);
             }
-            Message::WindowResized(width) => self.window_width = width,
+            Message::WindowResized(size) => {
+                self.window_width = size.width;
+                self.window_height = size.height;
+            }
             Message::ToggleTerminal => return self.toggle_terminal(),
-            Message::HideTerminal => self.hide_terminal(),
             Message::EndTerminal => {
                 if let Some(worktree) = self.selected_worktree_path.clone() {
                     return self.end_shell(&worktree);
@@ -1260,12 +1271,12 @@ impl App {
     }
 
     /// Watches every worktree's folder so the app refreshes itself after edits or
-    /// terminal git commands; also follows the window's width, the cursor while a
-    /// divider is dragged, and the diff's change shortcuts.
+    /// terminal git commands; also follows the window's size, the cursor while a
+    /// divider is dragged, the diff's change shortcuts, and the shells' output.
     pub fn subscription(&self) -> Subscription<Message> {
         // Always on, even without a workspace: the window reports its first size once,
         // when it opens.
-        let window_width = panels::window_width();
+        let window_size = panels::window_size();
         let drag = match self.dragging {
             Some(_) => panels::drag_events(),
             None => Subscription::none(),
@@ -1275,7 +1286,7 @@ impl App {
         let terminal_output = self.terminal_subscriptions();
 
         let Ok(workspace) = &self.workspace else {
-            return Subscription::batch([window_width, drag, focus, terminal_output]);
+            return Subscription::batch([window_size, drag, focus, terminal_output]);
         };
 
         let mut paths: Vec<PathBuf> = workspace
@@ -1290,11 +1301,13 @@ impl App {
 
         // A message per frame only while a Sync/Publish runs or the diff is loading, to
         // animate their spinners, while a section folds, while a toast comes, goes or
-        // counts down (which also closes it in time, see `Toasts::expire`), or while a
-        // change jumped to flashes; idle, the app draws nothing.
+        // counts down (which also closes it in time, see `Toasts::expire`), while a
+        // change jumped to flashes, or while the terminal opens or closes; idle, the app
+        // draws nothing.
         let moving = self.remote_op.is_some()
             || self.diff_loading_for().is_some()
             || self.is_folding()
+            || self.is_terminal_folding()
             || self.toasts.is_moving(self.now)
             || matches!(&self.diff, Some(Ok(diff)) if diff.is_flashing(self.now));
         let spinner = if moving {
@@ -1306,7 +1319,7 @@ impl App {
         Subscription::batch([
             watch::subscription(paths),
             spinner,
-            window_width,
+            window_size,
             drag,
             focus,
             diff::change_shortcuts(),
@@ -1364,9 +1377,16 @@ impl App {
                             .height(Fill)
                             .style(theme::background(c.panel)),
                         rule::vertical(1).style(theme::divider(c)),
-                        column![
-                            container(self.diff_panel()).width(Fill).height(Fill),
-                            self.terminal_panel(),
+                        // The terminal's grab area lies over the diff and the terminal
+                        // too, as a second layer that's always there (empty while the
+                        // terminal isn't open), so the diff keeps its state, its scroll
+                        // offset, when the terminal opens or closes.
+                        stack![
+                            column![
+                                container(self.diff_panel()).width(Fill).height(Fill),
+                                self.terminal_panel(),
+                            ],
+                            self.terminal_handle(),
                         ]
                         .width(Fill),
                     ]
@@ -1391,8 +1411,8 @@ impl App {
         if let Some(toasts) = self.toasts.view(c, self.now) {
             layers = layers.push(toasts);
         }
-        if self.dragging.is_some() {
-            layers = layers.push(panels::drag_overlay());
+        if let Some((divider, _)) = self.dragging {
+            layers = layers.push(panels::drag_overlay(divider));
         }
         layers.into()
     }

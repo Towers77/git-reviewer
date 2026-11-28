@@ -7,6 +7,9 @@
 //! sidebar = 312.0
 //! changes = 280.0
 //!
+//! [terminal]        # the dragged terminal panel's height, its bar included
+//! height = 300.0
+//!
 //! [sidebar]
 //! archived = ['C:\repos\old-project']   # archived repos, by their folder's full path
 //! archived_open = false                 # whether the Archived section is open
@@ -20,10 +23,10 @@
 //! accent = "Mauve"  # a Catppuccin accent by name, or a hex code
 //! ```
 //!
-//! The app owns this file and rewrites it whenever a divider is dropped, a repo is
-//! archived or the theme changes. Nobody needs to edit it, so a missing or broken one
-//! just means the defaults (the next save replaces it), and unknown keys are ignored
-//! rather than rejected. A bad `[theme]` value only resets the theme, and says so.
+//! The app owns this file and rewrites it whenever a divider is dropped (the terminal's
+//! too), a repo is archived or the theme changes. Nobody needs to edit it, so a missing
+//! or broken one just means the defaults (the next save replaces it), and unknown keys
+//! are ignored rather than rejected. A bad `[theme]` value only resets the theme, and says so.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -31,7 +34,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::app::PanelWidths;
+use crate::app::{PanelWidths, TerminalHeight};
 use crate::config::{self, Config, ConfigError};
 use crate::theme::palette::{Accent, ThemeSettings};
 
@@ -41,6 +44,7 @@ const FILE_NAME: &str = "state.toml";
 #[serde(default)]
 pub struct State {
     pub panels: PanelWidths,
+    pub terminal: TerminalHeight,
     pub sidebar: SidebarState,
     pub theme: ThemeSettings,
 }
@@ -138,6 +142,9 @@ mod tests {
         let state = parse("[panels]\nsidebar = 312.0\n");
         assert_eq!(state.panels.sidebar, 312.0);
         assert_eq!(state.panels.changes, PanelWidths::default().changes);
+        // A file from before the terminal: its default height.
+        assert_eq!(state.terminal, TerminalHeight::default());
+        assert_eq!(parse("[terminal]\nheight = 420.0\n").terminal.height, 420.0);
     }
 
     #[test]
@@ -207,6 +214,7 @@ mod tests {
     fn test_round_trip() {
         let mut state = State::default();
         state.panels.sidebar = 333.25;
+        state.terminal.height = 412.5;
         state
             .sidebar
             .archived

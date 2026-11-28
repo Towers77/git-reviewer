@@ -146,6 +146,9 @@ pub enum Message {
     DismissToast(u64),
     /// The mouse went onto (`true`) or off a toast, with the toast's id.
     ToastHovered(u64, bool),
+    /// A click, drag or key in a toast's message, with the toast's id: it selects
+    /// text, and edits are dropped (see `toast::Toasts::act`).
+    ToastMessageAction(u64, text_editor::Action),
     /// The window gained (`true`) or lost focus.
     WindowFocused(bool),
     /// The mouse went down on a divider between panels.
@@ -1106,6 +1109,7 @@ impl App {
             }
             Message::DismissToast(id) => self.toasts.dismiss(id, self.now),
             Message::ToastHovered(id, hovered) => self.toasts.hover(id, hovered, self.now),
+            Message::ToastMessageAction(id, action) => self.toasts.act(id, action),
             Message::WindowFocused(focused) => self.toasts.set_focused(focused, self.now),
             Message::DividerGrabbed(divider) => {
                 self.dragging = Some((divider, self.state.panels));

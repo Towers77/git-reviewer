@@ -8,6 +8,7 @@ mod file_icon;
 mod panels;
 mod popup;
 mod reveal;
+mod select_area;
 mod sidebar;
 mod slide;
 mod sticky;
@@ -55,6 +56,16 @@ pub enum Message {
     DiffScrolled(f32),
     /// The diff's scrolling area was drawn at a new height, in pixels.
     DiffResized(f32),
+    /// The mouse went down on the diff's code, moved with the button down, or let go:
+    /// selecting it (see `select_area`).
+    DiffPressed(select_area::Press),
+    DiffDragged(select_area::Drag),
+    DiffReleased,
+    /// Ctrl+C (⌘+C), Ctrl+A (⌘+A) or Escape, unused by any widget (see
+    /// `diff::selection_shortcuts`).
+    CopyDiffSelection,
+    SelectAllOfDiff,
+    ClearDiffSelection,
     /// A previous / next change arrow in the diff's header was clicked, or its shortcut
     /// pressed (see `diff::change_shortcuts`).
     JumpToChange(ChangeStep),
@@ -146,6 +157,9 @@ pub enum Message {
     DismissToast(u64),
     /// The mouse went onto (`true`) or off a toast, with the toast's id.
     ToastHovered(u64, bool),
+    /// A click, drag or key in a toast's message, with the toast's id: it selects
+    /// text, and edits are dropped (see `toast::Toasts::act`).
+    ToastMessageAction(u64, text_editor::Action),
     /// The window gained (`true`) or lost focus.
     WindowFocused(bool),
     /// The mouse went down on a divider between panels.
@@ -320,6 +334,11 @@ pub struct App {
     /// with the diff's own height, it tells how far down it scrolls, for the header's
     /// change arrows. It's the panel's, not the file's, so a new file keeps it.
     diff_viewport_height: f32,
+    /// While a selection is dragged, how far the mouse is above (negative) or below the
+    /// diff's visible area, 0 inside it: past an edge, the diff scrolls that way on each
+    /// frame (see `App::autoscroll_diff`), from `autoscrolled_at` on.
+    diff_overshoot: f32,
+    autoscrolled_at: Instant,
     /// The error toasts, shown or still leaving (see `toast`).
     toasts: Toasts,
     commit_message: text_editor::Content,
@@ -429,6 +448,8 @@ impl App {
             diff: None,
             diff_scroll_y: 0.0,
             diff_viewport_height: 0.0,
+            diff_overshoot: 0.0,
+            autoscrolled_at: Instant::now(),
             toasts: Toasts::default(),
             commit_message: text_editor::Content::new(),
             merge_prefill: None,
@@ -773,6 +794,12 @@ impl App {
             }
             Message::DiffScrolled(y) => self.diff_scroll_y = y,
             Message::DiffResized(height) => self.diff_viewport_height = height,
+            Message::DiffPressed(press) => self.diff_pressed(press),
+            Message::DiffDragged(drag) => self.diff_dragged(drag),
+            Message::DiffReleased => self.diff_released(),
+            Message::CopyDiffSelection => return self.copy_diff_selection(),
+            Message::SelectAllOfDiff => self.select_all_of_diff(),
+            Message::ClearDiffSelection => self.clear_diff_selection(),
             Message::JumpToChange(step) => return self.jump_to_change(step),
             Message::DiffHighlighted(diff, colors) => {
                 if let Some(Ok(view)) = &mut self.diff {
@@ -989,7 +1016,9 @@ impl App {
                 }
             }
             Message::Sync | Message::Publish => {} // one is already running
-            Message::Tick => {}                    // nothing to update; the redraw is the point
+            // Mostly nothing to update, the redraw is the point; but a selection dragged
+            // past the diff's edge scrolls it.
+            Message::Tick => return self.autoscroll_diff(),
             Message::RemovalRequested(removal) => {
                 if self.dialog_open {
                     return Task::none();
@@ -1106,6 +1135,7 @@ impl App {
             }
             Message::DismissToast(id) => self.toasts.dismiss(id, self.now),
             Message::ToastHovered(id, hovered) => self.toasts.hover(id, hovered, self.now),
+            Message::ToastMessageAction(id, action) => self.toasts.act(id, action),
             Message::WindowFocused(focused) => self.toasts.set_focused(focused, self.now),
             Message::DividerGrabbed(divider) => {
                 self.dragging = Some((divider, self.state.panels));
@@ -1213,13 +1243,15 @@ impl App {
 
         // A message per frame only while a Sync/Publish runs or the diff is loading, to
         // animate their spinners, while a section folds, while a toast comes, goes or
-        // counts down (which also closes it in time, see `Toasts::expire`), or while a
-        // change jumped to flashes; idle, the app draws nothing.
+        // counts down (which also closes it in time, see `Toasts::expire`), while a
+        // change jumped to flashes, or while a selection is dragged past the diff's edge;
+        // idle, the app draws nothing.
         let moving = self.remote_op.is_some()
             || self.diff_loading_for().is_some()
             || self.is_folding()
             || self.toasts.is_moving(self.now)
-            || matches!(&self.diff, Some(Ok(diff)) if diff.is_flashing(self.now));
+            || matches!(&self.diff, Some(Ok(diff)) if diff.is_flashing(self.now))
+            || self.diff_autoscrolls();
         let spinner = if moving {
             window::frames().map(|_| Message::Tick)
         } else {
@@ -1233,6 +1265,7 @@ impl App {
             drag,
             focus,
             diff::change_shortcuts(),
+            diff::selection_shortcuts(),
         ])
     }
 

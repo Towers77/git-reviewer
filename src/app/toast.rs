@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::scrollable::Direction;
+use iced::widget::text_editor::{Binding, KeyPress};
 use iced::widget::{
-    Space, container, keyed_column, mouse_area, opaque, row, scrollable, stack, text,
+    Space, container, keyed_column, mouse_area, opaque, row, scrollable, stack, text_editor,
 };
 use iced::{Animation, Color, Element, Event, Fill, Padding, Subscription, Vector, event, window};
 
@@ -72,6 +73,8 @@ struct Toast {
     id: u64,
     kind: Kind,
     message: String,
+    /// `message` as the read-only editor shows it, which holds what's selected in it.
+    text: text_editor::Content,
     about: Option<Topic>,
     /// `true` while it's shown: it animates to `false` when it's closed.
     shown: Animation<bool>,
@@ -156,6 +159,7 @@ impl Toasts {
             self.list.push(Toast {
                 id,
                 kind,
+                text: text_editor::Content::with_text(&message),
                 message,
                 about,
                 shown: Animation::new(false)
@@ -196,6 +200,19 @@ impl Toasts {
             self.hovered = None;
         }
         self.run_clocks(now);
+    }
+
+    /// A click, drag or key in toast `id`'s message. It's read-only: what selects text
+    /// (and so what Ctrl+C copies) goes through, and edits are dropped. `read_only` keeps
+    /// the keys that edit from getting here; this also drops what an IME commits, which
+    /// doesn't go through key bindings.
+    pub(super) fn act(&mut self, id: u64, action: text_editor::Action) {
+        if action.is_edit() {
+            return;
+        }
+        if let Some(toast) = self.list.iter_mut().find(|toast| toast.id == id) {
+            toast.text.perform(action);
+        }
     }
 
     /// The window gained or lost focus.
@@ -302,8 +319,18 @@ fn card<'a>(c: &Colors, opacity: f32, toast: &'a Toast, now: Instant) -> Element
         Kind::Error => (icons::CIRCLE_ALERT, c.danger, c.danger_border),
         Kind::Done => (icons::CIRCLE_CHECK, c.added, c.added_border),
     };
+    // A read-only editor rather than `text`, so the message can be selected and copied
+    // (iced selects text only in editors and inputs). Inside the scrollable it gets all
+    // the height it needs, so it never scrolls itself and leaves the wheel to the
+    // scrollable.
+    let editor = text_editor(&toast.text)
+        .on_action(move |action| Message::ToastMessageAction(toast.id, action))
+        .key_binding(read_only)
+        .size(text_sizes::SMALL)
+        .padding(0)
+        .style(theme::toast_message(c));
     let message = scrollable(
-        container(text(&toast.message).size(text_sizes::SMALL).width(Fill))
+        container(editor)
             // Room for the scrollbar, which is drawn over the content.
             .padding(Padding::ZERO.right(10.0)),
     )
@@ -334,6 +361,21 @@ fn card<'a>(c: &Colors, opacity: f32, toast: &'a Toast, now: Instant) -> Element
         .max_height(layouts::TOAST_MAX_HEIGHT)
         .style(theme::toast(c, border, opacity))
         .into()
+}
+
+/// A toast message's keys: only the ones that select or copy, like a read-only editor
+/// in VS Code. The others aren't taken, so they go on to the rest of the window.
+fn read_only(key_press: KeyPress) -> Option<Binding<Message>> {
+    match Binding::from_key_press(key_press)? {
+        binding @ (Binding::Copy
+        | Binding::SelectAll
+        | Binding::SelectWord
+        | Binding::SelectLine
+        | Binding::Select(_)
+        | Binding::Move(_)
+        | Binding::Unfocus) => Some(binding),
+        _ => None,
+    }
 }
 
 /// The bar along a confirmation's bottom edge, `left` (1 to 0) of its full length, which

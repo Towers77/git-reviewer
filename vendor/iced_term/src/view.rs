@@ -457,6 +457,8 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
 
             let mut last_line: Option<i32> = None;
             let mut bg_batch_rect = BackgroundRect::default();
+            // git-reviewer: the text run being gathered (see `TextRun`).
+            let mut run: Option<TextRun> = None;
 
             for indexed in content.grid.display_iter() {
                 // Compute per-cell geometry cheaply
@@ -572,24 +574,65 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     frame.fill(&cursor_rect, cursor_color);
                 }
 
+                // Resolve font style (bold/italic) from cell flags
+                let mut font = self.term.font.font_type;
+                if indexed
+                    .cell
+                    .flags
+                    .intersects(cell::Flags::BOLD | cell::Flags::DIM_BOLD)
+                {
+                    font.weight = FontWeight::Bold;
+                }
+                if indexed.cell.flags.contains(cell::Flags::ITALIC) {
+                    font.style = FontStyle::Italic;
+                }
+
+                // git-reviewer: plain ASCII is drawn in runs of cells with the same color
+                // and font, not cell by cell, so ligatures that span cells (Fira Code's
+                // `!=`, `->`) can form. A ligature takes as many cells as its characters,
+                // so a run keeps to the grid. The cursor's cell and anything else (wide
+                // characters, emoji) are still drawn on their own, in their cell.
+                let is_cursor = content.grid.cursor.point == indexed.point;
+                let plain = !is_cursor
+                    && (indexed.c.is_ascii_graphic()
+                        || indexed.c == ' '
+                        || indexed.c == '\t');
+                if plain {
+                    let c = if indexed.c == '\t' { ' ' } else { indexed.c };
+                    let column = indexed.point.column.0;
+                    match &mut run {
+                        Some(current)
+                            if current.continues(line, column, fg, font) =>
+                        {
+                            current.push(c);
+                        },
+                        _ => {
+                            if let Some(done) = run.take() {
+                                done.draw(frame, font_size, font_scale_factor);
+                            }
+                            run = Some(TextRun::new(
+                                line,
+                                column,
+                                x,
+                                cell_center_y,
+                                fg,
+                                font,
+                                c,
+                            ));
+                        },
+                    }
+                    continue;
+                }
+                if let Some(done) = run.take() {
+                    done.draw(frame, font_size, font_scale_factor);
+                }
+
                 // Draw text
                 if indexed.c != ' ' && indexed.c != '\t' {
-                    if content.grid.cursor.point == indexed.point
+                    if is_cursor
                         && content.terminal_mode.contains(TermMode::APP_CURSOR)
                     {
                         fg = bg;
-                    }
-                    // Resolve font style (bold/italic) from cell flags
-                    let mut font = self.term.font.font_type;
-                    if indexed
-                        .cell
-                        .flags
-                        .intersects(cell::Flags::BOLD | cell::Flags::DIM_BOLD)
-                    {
-                        font.weight = FontWeight::Bold;
-                    }
-                    if indexed.cell.flags.contains(cell::Flags::ITALIC) {
-                        font.style = FontStyle::Italic;
                     }
                     let text = Text {
                         content: indexed.cell.c.to_string(),
@@ -605,6 +648,11 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     };
                     frame.fill_text(text);
                 }
+            }
+
+            // git-reviewer: and the last text run.
+            if let Some(done) = run.take() {
+                done.draw(frame, font_size, font_scale_factor);
             }
 
             // Flush any remaining background run at the end
@@ -740,6 +788,87 @@ impl operation::Focusable for TerminalViewState {
 
     fn unfocus(&mut self) {
         self.focus = false;
+    }
+}
+
+/// git-reviewer: neighbouring cells on one line with the same color and font, drawn as
+/// one text so the font can shape them together (ligatures), from its first cell's left
+/// edge. Only plain ASCII goes in one, whose characters are each one cell wide.
+struct TextRun {
+    line: i32,
+    /// The column the next cell would have to be in to carry the run on (columns
+    /// rather than x positions: those are floats, which needn't add up exactly).
+    next_column: usize,
+    start_x: f32,
+    center_y: f32,
+    color: Color,
+    font: iced::Font,
+    content: String,
+}
+
+impl TextRun {
+    fn new(
+        line: i32,
+        column: usize,
+        x: f32,
+        center_y: f32,
+        color: Color,
+        font: iced::Font,
+        c: char,
+    ) -> Self {
+        Self {
+            line,
+            next_column: column + 1,
+            start_x: x,
+            center_y,
+            color,
+            font,
+            content: c.to_string(),
+        }
+    }
+
+    /// Whether the cell at `column` on `line`, in `color` and `font`, carries this run
+    /// on.
+    fn continues(
+        &self,
+        line: i32,
+        column: usize,
+        color: Color,
+        font: iced::Font,
+    ) -> bool {
+        self.line == line
+            && self.next_column == column
+            && self.color == color
+            && self.font == font
+    }
+
+    fn push(&mut self, c: char) {
+        self.content.push(c);
+        self.next_column += 1;
+    }
+
+    fn draw(
+        self,
+        frame: &mut iced::widget::canvas::Frame,
+        font_size: f32,
+        font_scale_factor: f32,
+    ) {
+        // Only spaces: nothing to draw.
+        if self.content.trim_end().is_empty() {
+            return;
+        }
+        frame.fill_text(Text {
+            content: self.content,
+            position: Point::new(self.start_x, self.center_y),
+            font: self.font,
+            size: iced_core::Pixels(font_size),
+            color: self.color,
+            align_x: Alignment::Left,
+            align_y: Vertical::Center,
+            shaping: Shaping::Advanced,
+            line_height: LineHeight::Relative(font_scale_factor),
+            ..Default::default()
+        });
     }
 }
 

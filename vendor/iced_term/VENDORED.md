@@ -19,6 +19,10 @@ Every change is marked with a `git-reviewer:` comment.
   with the same color and font, as one text) instead of one text per cell, so ligatures
   form. The cursor's cell and every other character (wide ones, emoji) are still drawn
   on their own, in their cell.
+- `src/view.rs`: the copy key (Ctrl+Shift+C, or Cmd+C on macOS) is captured like every
+  other key the terminal uses. It sends nothing to the shell, so it wasn't, and the
+  app's own Ctrl/Cmd+C (copy the diff's selection) then ran too, replacing what was
+  just copied.
 
 Left out of the copy: the package's `docs/` (the README's images), `Cargo.lock`,
 `CHANGELOG.md` and `Cargo.toml.orig`.

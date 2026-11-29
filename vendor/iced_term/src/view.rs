@@ -306,6 +306,7 @@ impl<'a> TerminalView<'a> {
         state: &mut TerminalViewState,
         clipboard: &mut dyn iced_graphics::core::Clipboard,
         event: &iced::keyboard::Event,
+        used: &mut bool,
     ) -> Option<Command> {
         let mut binding_action = BindingAction::Ignore;
         let last_content = self.term.backend.renderable_content();
@@ -376,6 +377,9 @@ impl<'a> TerminalView<'a> {
                     ClipboardKind::Standard,
                     self.term.backend.selectable_content(),
                 );
+                // git-reviewer: the key was used, though it sends nothing to the shell
+                // (see `update`).
+                *used = true;
             },
             _ => {},
         };
@@ -698,9 +702,23 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     return;
                 }
 
-                self.handle_keyboard_event(state, clipboard, keyboard_event)
+                // git-reviewer: copying sends no command, but the key is still the
+                // terminal's: captured, so the app's own shortcuts (the diff's
+                // Ctrl/Cmd+C) don't act on it too.
+                let mut used = false;
+                let commands: Vec<Command> = self
+                    .handle_keyboard_event(
+                        state,
+                        clipboard,
+                        keyboard_event,
+                        &mut used,
+                    )
                     .into_iter()
-                    .collect()
+                    .collect();
+                if used {
+                    shell.capture_event();
+                }
+                commands
             },
             _ => Vec::new(),
         };

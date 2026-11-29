@@ -12,6 +12,7 @@ mod sidebar;
 mod slide;
 mod sticky;
 mod terminal;
+mod terminal_scrollbar;
 mod theme_menu;
 mod toast;
 mod watch;
@@ -164,6 +165,12 @@ pub enum Message {
     EndTerminal,
     /// From the terminal widget: a key typed, a resize, the shell's output.
     Terminal(iced_term::Event),
+    /// A terminal's scrollbar was dragged or clicked: scroll the terminal with that id
+    /// that many lines back from the bottom.
+    TerminalScrolled(u64, usize),
+    /// A press on a terminal's panel outside the terminal widget (its padding, its
+    /// scrollbar): give the terminal with that id back the keyboard focus it dropped.
+    FocusTerminal(u64),
     /// An ended shell's output stream has stopped: its terminal, by id, can be dropped
     /// now, which ends the shell if it's still running (see `App::end_terminal`).
     TerminalEnded(u64),
@@ -1201,6 +1208,8 @@ impl App {
                 }
             }
             Message::Terminal(event) => return self.terminal_event(event),
+            Message::TerminalScrolled(terminal, offset) => self.scroll_terminal(terminal, offset),
+            Message::FocusTerminal(terminal) => return self.focus_terminal(terminal),
             Message::TerminalEnded(id) => {
                 self.ended_terminals.retain(|terminal| terminal.id != id);
                 // Its shell is on its way out: a removal waiting on it can go.

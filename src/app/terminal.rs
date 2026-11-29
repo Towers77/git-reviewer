@@ -16,14 +16,15 @@ use iced::keyboard::{
     self,
     key::{Code, Physical},
 };
-use iced::widget::{column, container, row, rule, space, text};
-use iced::{Alignment::Center, Animation, Element, Fill, Subscription, Task};
+use iced::widget::{column, container, mouse_area, row, rule, space, text};
+use iced::{Alignment::Center, Animation, Element, Fill, Padding, Subscription, Task};
 use iced_term::actions::Action;
 use iced_term::settings::{BackendSettings, FontSettings, Settings};
 use iced_term::{BackendCommand, ColorPalette, Terminal, TerminalView};
 
 use super::changes::icon_button;
 use super::reveal::reveal_at_height;
+use super::terminal_scrollbar;
 use super::{App, AppError, Message, panels};
 use crate::git::Workspace;
 use crate::theme::palette::{Rgb, TerminalColors, ThemeSettings};
@@ -195,6 +196,40 @@ impl App {
         Task::none()
     }
 
+    /// Gives the terminal with id `terminal` the keyboard focus, after a press on its
+    /// panel outside the terminal widget itself (see `Message::FocusTerminal`).
+    pub(super) fn focus_terminal(&self, terminal: u64) -> Task<Message> {
+        self.shells
+            .values()
+            .find(|shell| shell.terminal.id == terminal)
+            .map_or_else(Task::none, |shell| {
+                TerminalView::focus(shell.terminal.widget_id().clone())
+            })
+    }
+
+    /// The terminal with id `terminal`'s scrollbar was dragged or clicked: scrolls it
+    /// `offset` lines back from the bottom.
+    pub(super) fn scroll_terminal(&mut self, terminal: u64, offset: usize) {
+        let Some(shell) = self
+            .shells
+            .values_mut()
+            .find(|shell| shell.terminal.id == terminal)
+        else {
+            return;
+        };
+        // Not in a full-screen program (no history then), where iced_term turns a
+        // scroll into arrow keys for the program.
+        let scroll = shell.terminal.scroll_state();
+        if scroll.history == 0 {
+            return;
+        }
+        let delta = offset.min(scroll.history) as i32 - scroll.offset as i32;
+        if delta != 0 {
+            let command = iced_term::Command::ProxyToBackend(BackendCommand::Scroll(delta));
+            shell.terminal.handle(command);
+        }
+    }
+
     /// Colors every shell in the theme just picked (see `App::set_theme`), the hidden
     /// ones too.
     pub(super) fn recolor_shells(&mut self) {
@@ -298,10 +333,21 @@ impl App {
                 - layouts::TERMINAL_BAR_HEIGHT;
             let open = shell.shown.interpolate(0.0, 1.0, self.now);
             // Padded at the sides, so the text lines up with the bar's title instead of
-            // touching the panel's edges; the padding has the shell's background.
-            let view = container(TerminalView::show(&shell.terminal).map(Message::Terminal))
-                .padding([0.0, layouts::PANEL_PADDING_X])
-                .style(theme::background(c.background));
+            // touching the panel's edges; the padding has the shell's background. The
+            // scrollbar takes the right side's padding, at the panel's edge.
+            let scroll = shell.terminal.scroll_state();
+            let id = shell.terminal.id;
+            let body = container(row![
+                TerminalView::show(&shell.terminal).map(Message::Terminal),
+                space().width(layouts::PANEL_PADDING_X - terminal_scrollbar::WIDTH),
+                terminal_scrollbar::scrollbar(c, id, scroll),
+            ])
+            .padding(Padding::ZERO.left(layouts::PANEL_PADDING_X))
+            .style(theme::background(c.background));
+            // A press in the padding (or on the bar with nothing to scroll) makes the
+            // terminal widget drop its focus, as it does for any press outside it; in
+            // VS Code that's still the terminal, so it gets it back.
+            let view = mouse_area(body).on_press(Message::FocusTerminal(id));
             panel = panel.push(reveal_at_height(view, full, open));
         }
         Some(panel.into())

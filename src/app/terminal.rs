@@ -20,12 +20,13 @@ use iced::widget::{column, container, row, rule, space, text};
 use iced::{Alignment::Center, Animation, Element, Fill, Subscription, Task};
 use iced_term::actions::Action;
 use iced_term::settings::{BackendSettings, FontSettings, Settings};
-use iced_term::{BackendCommand, Terminal, TerminalView};
+use iced_term::{BackendCommand, ColorPalette, Terminal, TerminalView};
 
 use super::changes::icon_button;
 use super::reveal::reveal_at_height;
 use super::{App, AppError, Message, panels};
 use crate::git::Workspace;
+use crate::theme::palette::{Rgb, TerminalColors, ThemeSettings};
 use crate::theme::{self, fonts, icons, layouts, motion, text_sizes};
 
 /// How long removing a worktree waits on Windows after ending its shell: a folder that's
@@ -99,7 +100,8 @@ impl App {
             || program.clone(),
             |stem| stem.to_string_lossy().into_owned(),
         );
-        match Terminal::new(self.last_terminal_id, settings(program, args, &worktree)) {
+        let settings = settings(program, args, &worktree, &self.state.theme);
+        match Terminal::new(self.last_terminal_id, settings) {
             Ok(terminal) => {
                 let focus = TerminalView::focus(terminal.widget_id().clone());
                 // It opens from its bar, like any other time it's shown.
@@ -193,6 +195,16 @@ impl App {
         Task::none()
     }
 
+    /// Colors every shell in the theme just picked (see `App::set_theme`), the hidden
+    /// ones too.
+    pub(super) fn recolor_shells(&mut self) {
+        let palette = color_palette(&self.state.theme);
+        for shell in self.shells.values_mut() {
+            let recolor = iced_term::Command::ChangeTheme(Box::new(palette.clone()));
+            shell.terminal.handle(recolor);
+        }
+    }
+
     /// Sizes the shown shell to the panel. The terminal widget tells its shell its size
     /// only when its own size changes, and the widget is the same one whichever shell it
     /// draws: one shown in the place of another would keep the size it was last drawn at.
@@ -267,12 +279,15 @@ impl App {
         .spacing(6)
         .align_y(Center);
 
+        // The bar in the side panels' darker color, so it stands apart from the shell
+        // under it, which has the diff's background.
         let mut panel = column![
             rule::horizontal(1).style(theme::divider(c)),
             container(bar)
                 .height(layouts::TERMINAL_BAR_HEIGHT)
                 .padding([0.0, layouts::PANEL_PADDING_X])
-                .align_y(Center),
+                .align_y(Center)
+                .style(theme::background(c.panel)),
         ];
         // The shell, while it's shown or on its way in or out. It's laid out at its full
         // height throughout and only cut shorter (see `reveal_at_height`): resized every
@@ -282,11 +297,12 @@ impl App {
                 - layouts::DIVIDER_WIDTH
                 - layouts::TERMINAL_BAR_HEIGHT;
             let open = shell.shown.interpolate(0.0, 1.0, self.now);
-            panel = panel.push(reveal_at_height(
-                TerminalView::show(&shell.terminal).map(Message::Terminal),
-                full,
-                open,
-            ));
+            // Padded at the sides, so the text lines up with the bar's title instead of
+            // touching the panel's edges; the padding has the shell's background.
+            let view = container(TerminalView::show(&shell.terminal).map(Message::Terminal))
+                .padding([0.0, layouts::PANEL_PADDING_X])
+                .style(theme::background(c.background));
+            panel = panel.push(reveal_at_height(view, full, open));
         }
         Some(panel.into())
     }
@@ -319,21 +335,81 @@ fn in_workspace<E>(workspace: &Result<Workspace, E>, worktree: &Path) -> bool {
     })
 }
 
-/// How a shell is started: `program` in `folder`, in Fira Code like the diff.
-fn settings(program: String, args: Vec<String>, folder: &Path) -> Settings {
+/// How a shell is started: `program` in `folder`, in Fira Code like the diff, in the
+/// `theme`'s colors.
+fn settings(program: String, args: Vec<String>, folder: &Path, theme: &ThemeSettings) -> Settings {
     Settings {
         font: FontSettings {
-            size: text_sizes::SMALL,
+            size: layouts::TERMINAL_TEXT_SIZE,
             font_type: fonts::MONO,
             ..FontSettings::default()
         },
+        theme: iced_term::settings::ThemeSettings::new(Box::new(color_palette(theme))),
         backend: BackendSettings {
             program,
             args,
             env: HashMap::new(),
             working_directory: Some(folder.to_path_buf()),
         },
-        ..Settings::default()
+    }
+}
+
+/// The terminal's colors for `theme` (see `TerminalColors`), as iced_term takes them.
+fn color_palette(theme: &ThemeSettings) -> ColorPalette {
+    let colors = TerminalColors::new(theme);
+    let hex = |rgb: Rgb| rgb.to_string();
+    let [black, red, green, yellow, blue, magenta, cyan, white] = colors.normal.map(hex);
+    let [
+        bright_black,
+        bright_red,
+        bright_green,
+        bright_yellow,
+        bright_blue,
+        bright_magenta,
+        bright_cyan,
+        bright_white,
+    ] = colors.bright.map(hex);
+    let [
+        dim_black,
+        dim_red,
+        dim_green,
+        dim_yellow,
+        dim_blue,
+        dim_magenta,
+        dim_cyan,
+        dim_white,
+    ] = colors.dim.map(hex);
+
+    ColorPalette {
+        foreground: hex(colors.foreground),
+        background: hex(colors.background),
+        black,
+        red,
+        green,
+        yellow,
+        blue,
+        magenta,
+        cyan,
+        white,
+        bright_black,
+        bright_red,
+        bright_green,
+        bright_yellow,
+        bright_blue,
+        bright_magenta,
+        bright_cyan,
+        bright_white,
+        // Bold text in the plain text color, as in Catppuccin's themes.
+        bright_foreground: None,
+        dim_foreground: hex(colors.dim_foreground),
+        dim_black,
+        dim_red,
+        dim_green,
+        dim_yellow,
+        dim_blue,
+        dim_magenta,
+        dim_cyan,
+        dim_white,
     }
 }
 

@@ -107,6 +107,12 @@ pub mod layouts {
     pub const DIFF_HEADER_HEIGHT: f32 = 48.0;
     /// The terminal panel's bar (its name, hide and end), as tall as VS Code's.
     pub const TERMINAL_BAR_HEIGHT: f32 = 35.0;
+    /// The terminal's text size: the diff's 14, nudged so a Fira Code character is a
+    /// whole 9 pixels wide (its advance is 1200/1950 em, see `DIFF_CHAR_WIDTH`).
+    /// iced_term rounds its character cells down to whole pixels, so at 14 (8.6px)
+    /// every character sat 0.6px into the next one and the text looked squeezed. A hair
+    /// over the exact 14.625, so measuring can't land just under 9 and round to 8.
+    pub const TERMINAL_TEXT_SIZE: f32 = 14.63;
     /// The terminal panel's height, its divider and bar included: until it's dragged,
     /// and the least it's dragged to (the bar and about four lines of the shell).
     pub const TERMINAL_DEFAULT_HEIGHT: f32 = 300.0;

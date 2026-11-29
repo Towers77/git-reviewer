@@ -1,6 +1,6 @@
 [package]
 name = "git-reviewer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "A lightweight desktop app to review and commit changes across many git repos and worktrees"
 license = "MIT OR Apache-2.0"
@@ -23,6 +23,15 @@ syntect = { version = "5.3.0", default-features = false, features = ["plist-load
 # Draws the window icon from assets/app-icon/icon.svg. iced already uses this version
 # (with its default features) to draw SVGs, so nothing new is compiled.
 resvg = "0.45.1"
+# The embedded terminal: a terminal widget on alacritty's terminal emulator. Its API is
+# marked unstable, so it's pinned to the exact version. Vendored with a small patch (see
+# [patch.crates-io] below).
+iced_term = "=0.8.0"
+
+# iced_term 0.8.0 with its scroll position made readable, for the terminal's scrollbar
+# (see vendor/iced_term/VENDORED.md).
+[patch.crates-io]
+iced_term = { path = "vendor/iced_term" }
 
 [build-dependencies]
 # Builds the app icon into the Windows .exe (see build.rs).

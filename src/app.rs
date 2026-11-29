@@ -6,11 +6,19 @@ mod changes;
 mod diff;
 mod file_icon;
 mod panels;
+mod popup;
+mod reveal;
+mod select_area;
 mod sidebar;
+mod slide;
 mod sticky;
+mod terminal;
+mod terminal_scrollbar;
+mod theme_menu;
+mod toast;
 mod watch;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env::args;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
@@ -19,24 +27,25 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
 
 use iced::futures::channel::oneshot;
-use iced::widget::scrollable::Direction;
 use iced::widget::{
-    Container, button, column, container, opaque, row, rule, scrollable, space, stack, text,
-    text_editor,
+    Container, button, column, container, row, rule, space, stack, text, text_editor,
 };
-use iced::{Alignment::Center, Color, Element, Fill, Padding, Subscription, Task, window};
+use iced::{Alignment::Center, Animation, Color, Element, Fill, Subscription, Task, Theme, window};
 use rfd::{MessageButtons, MessageDialogResult, MessageLevel};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, ConfigError};
 use crate::git::{ChangeKind, Diff, DiffSource, GitError, Repo, Status, Workspace, Worktree};
-use crate::highlight::LineColors;
+use crate::highlight::{Flavor, LineColors};
 use crate::state::State;
 use crate::theme::icons::{self, icon};
-use crate::theme::{self, colors, fonts, icon_sizes, layouts, text_sizes};
-use diff::DiffView;
+use crate::theme::palette::Accent;
+use crate::theme::{self, Colors, fonts, icon_sizes, layouts, motion, text_sizes};
+use diff::{ChangeStep, DiffView};
 use panels::Divider;
-pub use panels::{PanelWidths, min_window_width};
+pub use panels::{PanelWidths, TerminalHeight, min_window_width};
+use theme_menu::{ThemeDrafts, ThemeEdit};
+use toast::{Confirmation, Kind as ToastKind, Toasts, Topic};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -47,6 +56,21 @@ pub enum Message {
     },
     /// The diff was scrolled; how far down it is now, in pixels.
     DiffScrolled(f32),
+    /// The diff's scrolling area was drawn at a new height, in pixels.
+    DiffResized(f32),
+    /// The mouse went down on the diff's code, moved with the button down, or let go:
+    /// selecting it (see `select_area`).
+    DiffPressed(select_area::Press),
+    DiffDragged(select_area::Drag),
+    DiffReleased,
+    /// Ctrl+C (⌘+C), Ctrl+A (⌘+A) or Escape, unused by any widget (see
+    /// `diff::selection_shortcuts`).
+    CopyDiffSelection,
+    SelectAllOfDiff,
+    ClearDiffSelection,
+    /// A previous / next change arrow in the diff's header was clicked, or its shortcut
+    /// pressed (see `diff::change_shortcuts`).
+    JumpToChange(ChangeStep),
     /// The syntax colors of a diff's lines are worked out (see
     /// `DiffView::start_highlighting`); `None` if it's not a language we highlight.
     DiffHighlighted(Arc<Diff>, Option<Vec<LineColors>>),
@@ -72,32 +96,56 @@ pub enum Message {
     ChooseRoot,
     /// The picker closed: the chosen folder, or `None` if it was cancelled.
     RootChosen(Option<PathBuf>),
-    /// A frame passed while a Sync/Publish runs; only redraws the spinning icon.
+    /// A frame passed while something moves on its own (a spinner, a fold, a toast);
+    /// only redraws it.
     Tick,
     /// A discard button was clicked: ask for confirmation first.
     DiscardRequested(DiscardScope),
     /// The confirmation dialog closed; `true` if the user said yes.
     DiscardAnswered(DiscardPlan, bool),
     Stage(String),
+    /// A merge change's +, or its group's: mark these conflicted files resolved.
+    ResolveRequested(Vec<String>),
+    /// Which of them still have conflicts in them (see `Worktree::files_with_conflicts`).
+    ResolveChecked(ResolvePlan, Result<Vec<String>, GitError>),
+    /// The "still has conflicts" dialog closed; `true` if the user said yes.
+    ResolveAnswered(ResolvePlan, bool),
+    /// The changes header's Abort button: ask, then abort the merge in progress.
+    AbortMergeRequested,
+    /// The Abort dialog closed, for that worktree's merge; `true` if the user said yes.
+    AbortMergeAnswered(PathBuf, bool),
     Unstage(String),
     StageAll,
     UnstageAll,
     CommitMessageEdited(text_editor::Action),
     Commit,
     FetchAll,
-    Fetched(Result<(), GitError>),
+    /// Fetch all is done: how many repos it fetched, and how it went.
+    Fetched(usize, Result<(), GitError>),
     Sync,
-    Synced(Result<(), GitError>),
+    /// A Sync or Publish is done: what its confirmation says (see
+    /// `App::remote_confirmation`), and how it went.
+    Synced(Confirmation, Result<(), GitError>),
     Publish,
-    Published(Result<(), GitError>),
+    Published(Confirmation, Result<(), GitError>),
     /// A footer button (remove worktree / delete branch) was clicked.
     RemovalRequested(Removal),
     /// The confirmation for a worktree with uncommitted changes closed; `true` if yes.
     RemovalAnswered(RemovalPlan, bool),
     /// A section header was clicked: fold the section away, or open it again.
     ToggleSection(Section),
-    /// A repo's archive button was clicked, with the repo's folder.
+    /// "Archive repository" was clicked in a repo's menu, with the repo's folder.
     ArchiveRepo(PathBuf),
+    /// A repo's ⋯ button was clicked, with the repo's folder: open its menu, or close it.
+    RepoMenuToggled(PathBuf),
+    /// The top bar's theme button was clicked: open the theme menu, or close it.
+    ThemeMenuToggled,
+    /// The open menu was closed by a click outside it or Escape (see `popup`).
+    MenuDismissed,
+    /// A change in the theme menu.
+    Theme(ThemeEdit),
+    /// A color was picked in a repo's menu, for its badge.
+    RepoColorPicked(PathBuf, Accent),
     /// An archived repo's unarchive button was clicked, with the repo's folder.
     UnarchiveRepo(PathBuf),
     /// The sidebar's Archived header was clicked: open or close the list.
@@ -107,20 +155,55 @@ pub enum Message {
         repo: PathBuf,
         hovered: bool,
     },
-    /// The error toast's close button was clicked.
-    DismissError,
+    /// A toast's close button was clicked, with the toast's id.
+    DismissToast(u64),
+    /// The mouse went onto (`true`) or off a toast, with the toast's id.
+    ToastHovered(u64, bool),
+    /// A click, drag or key in a toast's message, with the toast's id: it selects
+    /// text, and edits are dropped (see `toast::Toasts::act`).
+    ToastMessageAction(u64, text_editor::Action),
+    /// The window gained (`true`) or lost focus.
+    WindowFocused(bool),
     /// The mouse went down on a divider between panels.
     DividerGrabbed(Divider),
-    /// The cursor's x while a divider is dragged.
-    DividerDragged(f32),
+    /// Where the cursor is while a divider is dragged.
+    DividerDragged(iced::Point),
     DividerReleased,
-    /// The window's new width.
-    WindowResized(f32),
+    /// The window's new size.
+    WindowResized(iced::Size),
+    /// The changes header's terminal button, the terminal bar's chevron, or Ctrl+`: show
+    /// the selected worktree's terminal panel (starting its shell the first time), or
+    /// hide it down to its bar; the shell runs on.
+    ToggleTerminal,
+    /// The terminal panel's ×: end the selected worktree's shell.
+    EndTerminal,
+    /// From the terminal widget: a key typed, a resize, the shell's output.
+    Terminal(iced_term::Event),
+    /// A terminal's scrollbar was dragged or clicked: scroll the terminal with that id
+    /// that many lines back from the bottom.
+    TerminalScrolled(u64, usize),
+    /// A press on a terminal's panel outside the terminal widget (its padding, its
+    /// scrollbar): give the terminal with that id back the keyboard focus it dropped.
+    FocusTerminal(u64),
+    /// An ended shell's output stream has stopped: its terminal, by id, can be dropped
+    /// now, which ends the shell if it's still running (see `App::end_terminal`).
+    TerminalEnded(u64),
+}
+
+/// A dropdown menu (see `popup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenMenu {
+    /// A repo's ⋯ menu in the sidebar, by the repo's folder.
+    Repo(PathBuf),
+    /// The top bar's theme menu.
+    Theme,
 }
 
 /// A list section that folds away when its header is clicked, like VS Code's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Section {
+    /// The conflicted files group ("MERGE CHANGES").
+    Merge,
     /// The staged files group.
     Staged,
     /// The unstaged files group ("CHANGES").
@@ -171,6 +254,14 @@ pub struct DiscardPlan {
     worktree: PathBuf,
     /// `(path, is_untracked)`, as listed when the button was clicked.
     files: Vec<(String, bool)>,
+}
+
+/// Which conflicted files a + marks resolved, and in which worktree, fixed when it's
+/// clicked, like `DiscardPlan`: checking them and the dialog both take a while.
+#[derive(Debug, Clone)]
+pub struct ResolvePlan {
+    worktree: PathBuf,
+    paths: Vec<String>,
 }
 
 /// A workspace scanned on its own thread (see `App::rescan`), and the
@@ -258,32 +349,78 @@ pub struct App {
     /// How far down the diff is scrolled, in pixels: only the lines around it are built
     /// (see `diff::chunk_layers`).
     diff_scroll_y: f32,
-    error: Option<AppError>,
+    /// How tall the diff's scrolling area is, as last drawn (0 until it's first drawn):
+    /// with the diff's own height, it tells how far down it scrolls, for the header's
+    /// change arrows. It's the panel's, not the file's, so a new file keeps it.
+    diff_viewport_height: f32,
+    /// While a selection is dragged, how far the mouse is above (negative) or below the
+    /// diff's visible area, 0 inside it: past an edge, the diff scrolls that way on each
+    /// frame (see `App::autoscroll_diff`), from `autoscrolled_at` on.
+    diff_overshoot: f32,
+    autoscrolled_at: Instant,
+    /// The error toasts, shown or still leaving (see `toast`).
+    toasts: Toasts,
     commit_message: text_editor::Content,
+    /// The merge whose message was put in the commit box (its `MERGE_HEAD`), and the
+    /// box's text then: it's put there once per merge, so emptying the box sticks, and
+    /// taken out when the merge is over, unless it was edited (see `prefill_merge`).
+    merge_prefill: Option<(String, String)>,
     base_counts: Option<(String, (usize, usize))>,
-    /// Set when the selected repo's base from the config doesn't resolve. Kept apart
-    /// from `error` so it neither hides nor gets hidden by git errors.
+    /// Set when the selected repo's base from the config doesn't resolve: Del. branch
+    /// is then off. It's told in the toast; `reported_base_error` is the last one told,
+    /// kept across worktree switches so the same one isn't told again and again.
     base_error: Option<String>,
+    reported_base_error: Option<String>,
     /// Sections folded away by the user; every other section is open. Kept while the
     /// app runs, across worktree switches, like VS Code (not saved to the config).
     collapsed: HashSet<Section>,
+    /// The folding of every section opened or closed since the app started (see
+    /// `fold`). A section that was never clicked has none: it's simply open or closed.
+    folds: HashMap<Section, Animation<bool>>,
+    /// When the message being handled came in: what animations are drawn at. Set by
+    /// `update`, so `view` draws every animation at the same moment.
+    now: Instant,
     /// The repo whose sidebar header is under the cursor, by folder: it shows its archive
     /// button in place of its worktree count.
     hovered_repo: Option<PathBuf>,
-    /// What's remembered between runs in `state.toml`: the panel widths the user dragged
-    /// to (what's shown may be narrower: see `PanelWidths::fitted`).
+    /// The dropdown that's open, if any: one at a time.
+    menu: Option<OpenMenu>,
+    /// What the theme menu's hex fields show: what's typed, which may not be a color
+    /// yet. Set from the theme whenever the menu opens or a pick changes it.
+    theme_drafts: ThemeDrafts,
+    /// What's remembered between runs in `state.toml`: the panel sizes the user dragged
+    /// to (what's shown may be smaller: see `PanelWidths::fitted` and
+    /// `TerminalHeight::fitted`).
     state: State,
     /// The divider being dragged, if any, and the panel widths when the drag started
     /// (every move is worked out from them: see `PanelWidths::dragged`).
     dragging: Option<(Divider, PanelWidths)>,
     /// Infinite until the window first reports its size, which it does when it opens.
     window_width: f32,
+    window_height: f32,
+    /// Every color the UI draws with, worked out from `state.theme`, and iced's theme
+    /// made from them. Both are rebuilt only when the theme changes.
+    colors: Colors,
+    iced_theme: Theme,
+    /// The running shells, by worktree folder (see `terminal`).
+    shells: HashMap<PathBuf, terminal::Shell>,
+    /// The terminal panel's size, as last drawn (see `App::fit_shown_shell`); `None`
+    /// until a shell is first shown.
+    terminal_size: Option<iced::Size>,
+    /// Ended shells whose output streams may still run, each dropped by its
+    /// `Message::TerminalEnded` (see `App::end_terminal`).
+    ended_terminals: Vec<iced_term::Terminal>,
+    /// Worktree removals waiting for the worktree's shell to be dropped (see `remove`),
+    /// by the shell's terminal id, with their `force`.
+    removals_after_shells: HashMap<u64, (RemovalPlan, bool)>,
+    /// The id the last shell started was given (see `toggle_terminal`).
+    last_terminal_id: u64,
 }
 impl App {
     /// The root comes from the command line when one is given (and is then remembered
     /// in the config), otherwise from the config.
     pub fn new() -> Self {
-        let mut error = None;
+        let mut errors = Vec::new();
         // Only an existing folder is used (and remembered): a typo on the command line
         // must not replace a good saved root.
         let cli_root = args()
@@ -292,7 +429,7 @@ impl App {
             .and_then(|path| match absolute(&path) {
                 Ok(path) if path.is_dir() => Some(path),
                 _ => {
-                    error = Some(AppError::Message(format!(
+                    errors.push(AppError::Message(format!(
                         "`{}` is not a folder; ignoring it",
                         path.display()
                     )));
@@ -307,7 +444,7 @@ impl App {
                 if cli_root.is_some() && config.root != cli_root {
                     config.root = cli_root.clone();
                     if let Err(err) = config.save() {
-                        error = Some(config_error(err));
+                        errors.push(config_error(err));
                     }
                 }
                 config
@@ -315,10 +452,16 @@ impl App {
             // An unreadable or invalid file is reported and left untouched (saving
             // over it would destroy whatever the user wrote); the app runs on defaults.
             Err(err) => {
-                error = Some(config_error(err));
+                errors.push(config_error(err));
                 Config::default()
             }
         };
+
+        let (state, bad_theme) = State::load();
+        if let Some(warning) = &bad_theme {
+            errors.push(AppError::Message(warning.clone()));
+        }
+        let colors = Colors::new(&state.theme);
 
         let mut app = App {
             workspace: Err(AppError::Message(String::new())), // replaced by the scan below
@@ -338,16 +481,40 @@ impl App {
             config_is_writable,
             diff: None,
             diff_scroll_y: 0.0,
-            error,
+            diff_viewport_height: 0.0,
+            diff_overshoot: 0.0,
+            autoscrolled_at: Instant::now(),
+            toasts: Toasts::default(),
             commit_message: text_editor::Content::new(),
+            merge_prefill: None,
             base_counts: None,
             base_error: None,
+            reported_base_error: None,
             collapsed: HashSet::new(),
+            folds: HashMap::new(),
+            now: Instant::now(),
             hovered_repo: None,
-            state: State::load(),
+            menu: None,
+            theme_drafts: ThemeDrafts::default(),
+            state,
             dragging: None,
             window_width: f32::INFINITY,
+            window_height: f32::INFINITY,
+            iced_theme: theme::app_theme(&colors),
+            colors,
+            shells: HashMap::new(),
+            terminal_size: None,
+            ended_terminals: Vec::new(),
+            removals_after_shells: HashMap::new(),
+            last_terminal_id: 0,
         };
+        for error in errors {
+            app.show_error(error);
+        }
+        // Written now, so the file matches what the toast says.
+        if bad_theme.is_some() {
+            app.save_state("the default theme");
+        }
         app.scan_now();
         app
     }
@@ -400,12 +567,42 @@ impl App {
         })
     }
 
+    /// Marks a plan's files resolved (stages them) in the worktree it was made for,
+    /// found by path, in order on the git thread. `Message::ActionDone` follows.
+    fn resolve(&self, plan: ResolvePlan) -> Task<Message> {
+        let worktree = match &self.workspace {
+            Ok(workspace) => workspace.find_worktree(&plan.worktree).cloned(),
+            Err(_) => None,
+        };
+        let Some(worktree) = worktree else {
+            return Task::none();
+        };
+        in_order(move || worktree.stage_paths(&plan.paths))
+            .map(|result| Message::ActionDone(or_crashed(result)))
+    }
+
     /// Carries out a removal on the worktree it was planned for (found by path, not
     /// whichever is selected now), in order on the git thread (see `in_order`): deleting
     /// a big worktree's files takes a while. `force` lets git throw away the worktree's
     /// uncommitted changes; the branch is still deleted with `-d`, which refuses to lose
     /// commits. `Message::Removed` follows.
-    fn remove(&self, plan: RemovalPlan, force: bool) -> Task<Message> {
+    ///
+    /// The worktree's shell, if it has one, is ended first, and the removal waits until
+    /// it's dropped (`Message::TerminalEnded`, see `App::end_terminal`).
+    fn remove(&mut self, plan: RemovalPlan, force: bool) -> Task<Message> {
+        match self.shells.remove(&plan.worktree) {
+            Some(shell) => {
+                self.removals_after_shells
+                    .insert(shell.terminal.id, (plan, force));
+                self.end_terminal(shell.terminal)
+            }
+            None => self.start_removal(plan, force, false),
+        }
+    }
+
+    /// The removal itself (see `remove`). `shell_ended` says the worktree's shell was
+    /// just ended.
+    fn start_removal(&self, plan: RemovalPlan, force: bool, shell_ended: bool) -> Task<Message> {
         let repo = match &self.workspace {
             Ok(workspace) => workspace.find_repo(&plan.worktree).cloned(),
             Err(_) => None,
@@ -414,8 +611,14 @@ impl App {
             return Task::none();
         };
 
+        // On Windows, a program's current folder can't be deleted, and a shell takes a
+        // moment to exit once its terminal is dropped (see `terminal::SHELL_EXIT_WAIT`).
+        let wait_for_shell = cfg!(windows) && shell_ended;
         let worktree = plan.worktree.clone();
         in_order(move || {
+            if wait_for_shell {
+                thread::sleep(terminal::SHELL_EXIT_WAIT);
+            }
             repo.remove_worktree(&plan.worktree, force).and_then(|()| {
                 match (plan.removal, &plan.branch) {
                     (Removal::Branch, Some(branch)) => repo.delete_branch(branch),
@@ -434,12 +637,14 @@ impl App {
         if self.config_is_writable {
             self.config.root = Some(root);
             if let Err(err) = self.config.save() {
-                self.error = Some(config_error(err));
+                self.show_error(config_error(err));
             }
         }
 
         self.scan_now();
-        self.select_worktree(None)
+        // The old root's worktrees, shells and all, are gone from the app.
+        let ended = self.end_unlisted_shells();
+        Task::batch([ended, self.select_worktree(None)])
     }
 
     /// Selects a worktree, or none, and forgets what was shown of the previous one. Its
@@ -453,6 +658,8 @@ impl App {
         self.status = None;
         self.base_counts = None;
         self.base_error = None;
+        // Its shell, if its panel is shown, takes the place of the previous one's.
+        self.fit_shown_shell();
         self.load_status()
     }
 
@@ -462,6 +669,9 @@ impl App {
     fn scan_now(&mut self) {
         self.workspace = scan_root(self.root.as_deref(), &self.state.sidebar.archived);
         self.workspace_version += 1;
+        if matches!(self.menu, Some(OpenMenu::Repo(_))) {
+            self.menu = None;
+        }
     }
 
     /// Drops the result of a rescan that's running, and queues a fresh one: for changes
@@ -501,12 +711,16 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.now = Instant::now();
+        self.toasts.expire(self.now);
+        self.toasts.prune(self.now);
         let task = self.handle(message);
 
         // Many messages can load a diff (opening a file, staging, a refresh...), so a
         // new one's highlighting is started here, after any of them.
+        let flavor = Flavor::for_background(self.colors.light);
         match &mut self.diff {
-            Some(Ok(diff)) => match diff.start_highlighting() {
+            Some(Ok(diff)) => match diff.start_highlighting(flavor) {
                 Some(highlighting) => Task::batch([task, highlighting]),
                 None => task,
             },
@@ -523,8 +737,9 @@ impl App {
                 if matches!(message, Message::Refresh) {
                     match Config::load() {
                         Ok(config) => self.config.bases = config.bases,
-                        Err(err) => self.error = Some(config_error(err)),
+                        Err(err) => self.show_error(config_error(err)),
                     }
+                    self.reported_base_error = None;
                 }
                 return self.rescan();
             }
@@ -537,6 +752,18 @@ impl App {
                     // `workspace_version`).
                     Some(Scanned { version, workspace }) if version == self.workspace_version => {
                         self.workspace = Arc::unwrap_or_clone(workspace);
+                        // A repo's menu stays open only while the repo is still there;
+                        // else it would open by itself if the repo came back.
+                        if let Some(OpenMenu::Repo(open)) = &self.menu {
+                            let kept = self.workspace.as_ref().is_ok_and(|workspace| {
+                                workspace.repos().iter().any(|repo| repo.path() == open)
+                            });
+                            if !kept {
+                                self.menu = None;
+                            }
+                        }
+                        // Worktrees removed outside the app take their shells along.
+                        tasks.push(self.end_deleted_shells());
                         // The selected worktree may be gone (removed outside the app).
                         let task = if self.selected_worktree().is_none() {
                             self.select_worktree(None)
@@ -547,7 +774,7 @@ impl App {
                     }
                     Some(_) => {}
                     None => {
-                        self.error = Some(AppError::Message(
+                        self.show_error(AppError::Message(
                             "Refreshing stopped unexpectedly (an internal error)".to_string(),
                         ));
                     }
@@ -603,7 +830,7 @@ impl App {
                 return Task::batch(tasks);
             }
             Message::WatchFailed(reason) => {
-                self.error = Some(AppError::Message(format!(
+                self.show_error(AppError::Message(format!(
                     "Auto-refresh unavailable ({reason}); use Refresh"
                 )));
             }
@@ -634,14 +861,118 @@ impl App {
                 return self.load_diff();
             }
             Message::DiffScrolled(y) => self.diff_scroll_y = y,
+            Message::DiffResized(height) => self.diff_viewport_height = height,
+            Message::DiffPressed(press) => self.diff_pressed(press),
+            Message::DiffDragged(drag) => self.diff_dragged(drag),
+            Message::DiffReleased => self.diff_released(),
+            Message::CopyDiffSelection => return self.copy_diff_selection(),
+            Message::SelectAllOfDiff => self.select_all_of_diff(),
+            Message::ClearDiffSelection => self.clear_diff_selection(),
+            Message::JumpToChange(step) => return self.jump_to_change(step),
             Message::DiffHighlighted(diff, colors) => {
                 if let Some(Ok(view)) = &mut self.diff {
                     view.set_colors(&diff, colors.as_deref());
                 }
             }
             Message::Stage(path) => return self.act(move |worktree| worktree.stage(&path)),
+            Message::ResolveRequested(paths) => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                let Some(worktree) = self.selected_worktree().cloned() else {
+                    return Task::none();
+                };
+                let plan = ResolvePlan {
+                    worktree: worktree.path().to_path_buf(),
+                    paths,
+                };
+                // Read on a thread: each file is read from disk to look for markers.
+                let paths = plan.paths.clone();
+                return on_thread(move || worktree.files_with_conflicts(&paths))
+                    .map(move |result| Message::ResolveChecked(plan.clone(), or_crashed(result)));
+            }
+            Message::ResolveChecked(plan, Ok(unresolved)) if unresolved.is_empty() => {
+                return self.resolve(plan);
+            }
+            Message::ResolveChecked(plan, Ok(unresolved)) => {
+                // Another dialog opened while the files were read.
+                if self.dialog_open {
+                    return Task::none();
+                }
+                // The same OS dialog as discarding (see `DiscardRequested`).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Mark resolved")
+                    .set_description(resolve_question(&unresolved))
+                    .set_buttons(MessageButtons::YesNo);
+
+                self.dialog_open = true;
+                return Task::perform(dialog.show(), move |answer| {
+                    Message::ResolveAnswered(plan, answer == MessageDialogResult::Yes)
+                });
+            }
+            Message::ResolveChecked(_, Err(err)) => self.report(Err::<(), _>(err)),
+            Message::ResolveAnswered(plan, confirmed) => {
+                self.dialog_open = false;
+                if confirmed {
+                    return self.resolve(plan);
+                }
+            }
+            Message::AbortMergeRequested => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                let (Some(worktree), Some(Ok(status))) = (self.selected_worktree(), &self.status)
+                else {
+                    return Task::none();
+                };
+                let Some(merge) = &status.merge else {
+                    return Task::none();
+                };
+                // The same OS dialog as discarding (see `DiscardRequested`).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Abort merge")
+                    .set_description(format!(
+                        "Abort merging {}? Its changes, and the conflicts you've resolved, \
+                         will be lost.\n\n{WARNING}",
+                        merge.name
+                    ))
+                    .set_buttons(MessageButtons::YesNo);
+
+                // For this worktree, whichever is selected by the time it's answered.
+                let worktree = worktree.path().to_path_buf();
+                self.dialog_open = true;
+                return Task::perform(dialog.show(), move |answer| {
+                    Message::AbortMergeAnswered(worktree, answer == MessageDialogResult::Yes)
+                });
+            }
+            Message::AbortMergeAnswered(worktree, confirmed) => {
+                self.dialog_open = false;
+                let worktree = match &self.workspace {
+                    Ok(workspace) if confirmed => workspace.find_worktree(&worktree).cloned(),
+                    _ => None,
+                };
+                if let Some(worktree) = worktree {
+                    return in_order(move || worktree.abort_merge())
+                        .map(|result| Message::ActionDone(or_crashed(result)));
+                }
+            }
             Message::Unstage(path) => return self.act(move |worktree| worktree.unstage(&path)),
-            Message::StageAll => return self.act(Worktree::stage_all),
+            Message::StageAll => {
+                // The Changes group's files as listed now, and not the merge changes:
+                // `git add -A` would mark those resolved too (see `stage_paths`).
+                let Some(Ok(status)) = &self.status else {
+                    return Task::none();
+                };
+                let paths: Vec<String> = status
+                    .files
+                    .iter()
+                    .filter(|file| file.unstaged.is_some())
+                    .map(|file| file.path.clone())
+                    .collect();
+                return self.act(move |worktree| worktree.stage_paths(&paths));
+            }
             Message::UnstageAll => return self.act(Worktree::unstage_all),
             Message::CommitMessageEdited(action) => {
                 self.commit_message.perform(action);
@@ -666,12 +997,22 @@ impl App {
             Message::FetchAll => {
                 if let Ok(workspace) = &self.workspace {
                     let repos = workspace.repos().to_vec();
+                    let count = repos.len();
                     return on_thread(move || Repo::fetch_all(&repos))
-                        .map(|result| Message::Fetched(or_crashed(result)));
+                        .map(move |result| Message::Fetched(count, or_crashed(result)));
                 }
             }
-            Message::Fetched(result) => {
-                self.report(result);
+            Message::Fetched(count, result) => {
+                match fetched_message(count) {
+                    Some(message) => {
+                        let done = Confirmation {
+                            message,
+                            about: Topic::FetchAll,
+                        };
+                        self.confirm(result, done);
+                    }
+                    None => self.report(result),
+                }
                 // `fetch --prune` can make upstreams gone in any worktree, so rescan
                 // everything rather than just the selected status.
                 return self.rescan();
@@ -681,28 +1022,30 @@ impl App {
             Message::Sync if self.remote_op.is_none() => {
                 if let Some(worktree) = self.selected_worktree().cloned() {
                     self.remote_op = Some((RemoteOp::Sync, Instant::now()));
+                    let done = self.remote_confirmation(RemoteOp::Sync, worktree.path());
                     // In order: a pull changes the worktree, like staging does.
                     return in_order(move || worktree.sync())
-                        .map(|result| Message::Synced(or_crashed(result)));
+                        .map(move |result| Message::Synced(done.clone(), or_crashed(result)));
                 }
             }
-            Message::Synced(result) => {
+            Message::Synced(done, result) => {
                 self.remote_op = None;
-                self.report(result);
+                self.confirm(result, done);
                 return self.load_status();
             }
             Message::Publish if self.remote_op.is_none() => {
                 if let Some(worktree) = self.selected_worktree().cloned() {
                     self.remote_op = Some((RemoteOp::Publish, Instant::now()));
+                    let done = self.remote_confirmation(RemoteOp::Publish, worktree.path());
                     // Not in order: a push changes nothing in the worktree, so staging
                     // and committing needn't wait for the network.
                     return on_thread(move || worktree.publish())
-                        .map(|result| Message::Published(or_crashed(result)));
+                        .map(move |result| Message::Published(done.clone(), or_crashed(result)));
                 }
             }
-            Message::Published(result) => {
+            Message::Published(done, result) => {
                 self.remote_op = None;
-                self.report(result);
+                self.confirm(result, done);
                 return self.load_status();
             }
             Message::DiscardRequested(scope) => {
@@ -741,7 +1084,9 @@ impl App {
                 }
             }
             Message::Sync | Message::Publish => {} // one is already running
-            Message::Tick => {}                    // nothing to update; the redraw is the point
+            // Mostly nothing to update, the redraw is the point; but a selection dragged
+            // past the diff's edge scrolls it.
+            Message::Tick => return self.autoscroll_diff(),
             Message::RemovalRequested(removal) => {
                 if self.dialog_open {
                     return Task::none();
@@ -776,9 +1121,19 @@ impl App {
             }
             Message::ToggleSection(section) => {
                 // `remove` is false when it wasn't collapsed: then collapse it.
-                if !self.collapsed.remove(&section) {
-                    self.collapsed.insert(section);
+                let open = self.collapsed.remove(&section);
+                if !open {
+                    self.collapsed.insert(section.clone());
                 }
+                // From wherever it is: a click mid-fold turns it back from there.
+                self.folds
+                    .entry(section)
+                    .or_insert_with(|| {
+                        Animation::new(!open)
+                            .duration(motion::DURATION)
+                            .easing(motion::EASING)
+                    })
+                    .go_mut(open, self.now);
             }
             Message::ArchiveRepo(repo) => {
                 // An archived repo's worktrees aren't listed or refreshed any more, so
@@ -797,12 +1152,15 @@ impl App {
                 if let Ok(workspace) = &mut self.workspace {
                     workspace.archive(&repo);
                 }
+                // Its worktrees' shells too: they're not listed any more.
+                let task = Task::batch([task, self.end_archived_shells(&repo)]);
                 self.invalidate_scans();
                 // Its row is gone, so its `on_exit` never comes: without this, the repo
-                // would come back from the Archived list showing its archive button.
+                // would come back from the Archived list showing its ⋯ button.
                 if self.hovered_repo.as_ref() == Some(&repo) {
                     self.hovered_repo = None;
                 }
+                self.menu = None;
                 self.state.sidebar.archived.insert(repo);
                 self.save_state("the archived repos");
                 return task;
@@ -832,60 +1190,142 @@ impl App {
                     self.hovered_repo = None;
                 }
             }
+            Message::RepoMenuToggled(repo) => self.toggle_menu(OpenMenu::Repo(repo)),
+            Message::ThemeMenuToggled => self.toggle_menu(OpenMenu::Theme),
+            Message::MenuDismissed => self.menu = None,
+            Message::Theme(edit) => self.edit_theme(edit),
+            // The menu stays open, so the new pick shows in its swatches.
+            Message::RepoColorPicked(repo, color) => {
+                self.state.sidebar.repo_colors.insert(repo, color);
+                self.save_state("the repo's color");
+            }
             Message::ToggleArchived => {
                 self.state.sidebar.archived_open = !self.state.sidebar.archived_open;
                 self.save_state("the Archived list's state");
             }
-            Message::DismissError => self.error = None,
+            Message::DismissToast(id) => self.toasts.dismiss(id, self.now),
+            Message::ToastHovered(id, hovered) => self.toasts.hover(id, hovered, self.now),
+            Message::ToastMessageAction(id, action) => self.toasts.act(id, action),
+            Message::WindowFocused(focused) => self.toasts.set_focused(focused, self.now),
             Message::DividerGrabbed(divider) => {
                 self.dragging = Some((divider, self.state.panels));
             }
-            Message::DividerDragged(x) => {
-                if let Some((divider, start)) = self.dragging {
-                    self.state.panels = start.dragged(divider, x, self.window_width);
+            Message::DividerDragged(cursor) => match self.dragging {
+                Some((Divider::Terminal, _)) => {
+                    self.state.terminal = TerminalHeight::dragged(cursor.y, self.window_height);
+                }
+                Some((divider, start)) => {
+                    self.state.panels = start.dragged(divider, cursor.x, self.window_width);
+                }
+                None => {}
+            },
+            Message::DividerReleased => {
+                // Saved once, when the drag ends, rather than on every move.
+                let what = match self.dragging.take() {
+                    Some((Divider::Terminal, _)) => "the terminal's height",
+                    _ => "the panel widths",
+                };
+                self.save_state(what);
+            }
+            Message::WindowResized(size) => {
+                self.window_width = size.width;
+                self.window_height = size.height;
+            }
+            Message::ToggleTerminal => return self.toggle_terminal(),
+            Message::EndTerminal => {
+                if let Some(worktree) = self.selected_worktree_path.clone() {
+                    return self.end_shell(&worktree);
                 }
             }
-            Message::DividerReleased => {
-                self.dragging = None;
-                // Saved once, when the drag ends, rather than on every move.
-                self.save_state("the panel widths");
+            Message::Terminal(event) => return self.terminal_event(event),
+            Message::TerminalScrolled(terminal, offset) => self.scroll_terminal(terminal, offset),
+            Message::FocusTerminal(terminal) => return self.focus_terminal(terminal),
+            Message::TerminalEnded(id) => {
+                self.ended_terminals.retain(|terminal| terminal.id != id);
+                // Its shell is on its way out: a removal waiting on it can go.
+                if let Some((plan, force)) = self.removals_after_shells.remove(&id) {
+                    return self.start_removal(plan, force, true);
+                }
             }
-            Message::WindowResized(width) => self.window_width = width,
         }
         Task::none()
     }
 
-    /// Shows a failed action's error in the toast. Success leaves the toast alone: like
-    /// VS Code's error notifications, it stays until it's closed or a newer error
-    /// replaces it, so it can't vanish before it's read.
+    /// Shows a failed action's error in a toast. Success shows nothing (the actions
+    /// that confirm it use `confirm`). Like VS Code's error notifications, the toast
+    /// stays until it's closed (or pushed out by newer ones, see `toast::Toasts::push`),
+    /// so it can't vanish before it's read.
     fn report<T>(&mut self, result: Result<T, GitError>) {
         if let Err(err) = result {
-            self.error = Some(err.into());
+            self.show_error(err.into());
         }
     }
 
-    /// Writes `state.toml`. A failure is shown in the toast, naming `what` wasn't saved;
+    /// Like `report`, for an action whose success is worth telling (a push, a fetch):
+    /// then `done` shows in a toast that closes itself, and closes the error the same
+    /// action left open last time. The error, if it fails again, is about it too.
+    fn confirm(&mut self, result: Result<(), GitError>, done: Confirmation) {
+        let (kind, message) = match result {
+            Ok(()) => (ToastKind::Done, done.message),
+            Err(err) => (ToastKind::Error, AppError::from(err).to_string()),
+        };
+        self.toasts.push(kind, message, Some(done.about), self.now);
+    }
+
+    /// What the Sync or Publish of `worktree` (the selected one) confirms once it's
+    /// through. Worked out when it's clicked, so it still names the right branch if the
+    /// selection changes while it runs.
+    fn remote_confirmation(&self, op: RemoteOp, worktree: &Path) -> Confirmation {
+        let status = match &self.status {
+            Some(Ok(status)) => Some(status),
+            _ => None,
+        };
+        let branch = status
+            .and_then(|status| status.branch.as_deref())
+            .unwrap_or("HEAD");
+        let message = match (op, status.and_then(|status| status.upstream.as_ref())) {
+            (RemoteOp::Publish, _) => format!("Published {branch} to origin."),
+            (RemoteOp::Sync, Some(upstream)) => {
+                format!("Synced {branch} with {}.", upstream.name)
+            }
+            (RemoteOp::Sync, None) => format!("Synced {branch}."),
+        };
+        Confirmation {
+            message,
+            about: Topic::Remote(worktree.to_path_buf()),
+        }
+    }
+
+    fn show_error(&mut self, error: AppError) {
+        self.toasts
+            .push(ToastKind::Error, error.to_string(), None, self.now);
+    }
+
+    /// Writes `state.toml`. A failure is shown in a toast, naming `what` wasn't saved;
     /// the change still applies until the app closes.
     fn save_state(&mut self, what: &str) {
         if let Err(err) = self.state.save() {
-            self.error = Some(AppError::Message(format!("Couldn't save {what}: {err}")));
+            self.show_error(AppError::Message(format!("Couldn't save {what}: {err}")));
         }
     }
 
     /// Watches every worktree's folder so the app refreshes itself after edits or
-    /// terminal git commands; also follows the window's width, and the cursor while a
-    /// divider is dragged.
+    /// terminal git commands; also follows the window's size, the cursor while a
+    /// divider is dragged, the diff's change shortcuts, and the shells' output.
     pub fn subscription(&self) -> Subscription<Message> {
         // Always on, even without a workspace: the window reports its first size once,
         // when it opens.
-        let window_width = panels::window_width();
+        let window_size = panels::window_size();
         let drag = match self.dragging {
             Some(_) => panels::drag_events(),
             None => Subscription::none(),
         };
 
+        let focus = toast::window_focus();
+        let terminal_output = self.terminal_subscriptions();
+
         let Ok(workspace) = &self.workspace else {
-            return Subscription::batch([window_width, drag]);
+            return Subscription::batch([window_size, drag, focus, terminal_output]);
         };
 
         let mut paths: Vec<PathBuf> = workspace
@@ -899,24 +1339,50 @@ impl App {
         paths.sort();
 
         // A message per frame only while a Sync/Publish runs or the diff is loading, to
-        // animate their spinners; idle, the app draws nothing.
-        let spinner = if self.remote_op.is_some() || self.diff_loading_for().is_some() {
+        // animate their spinners, while a section folds, while a toast comes, goes or
+        // counts down (which also closes it in time, see `Toasts::expire`), while a
+        // change jumped to flashes, while a selection is dragged past the diff's edge, or
+        // while the terminal opens or closes; idle, the app draws nothing.
+        let moving = self.remote_op.is_some()
+            || self.diff_loading_for().is_some()
+            || self.is_folding()
+            || self.is_terminal_folding()
+            || self.toasts.is_moving(self.now)
+            || matches!(&self.diff, Some(Ok(diff)) if diff.is_flashing(self.now))
+            || self.diff_autoscrolls();
+        let spinner = if moving {
             window::frames().map(|_| Message::Tick)
         } else {
             Subscription::none()
         };
 
-        Subscription::batch([watch::subscription(paths), spinner, window_width, drag])
+        Subscription::batch([
+            watch::subscription(paths),
+            spinner,
+            window_size,
+            drag,
+            focus,
+            diff::change_shortcuts(),
+            diff::selection_shortcuts(),
+            terminal::shortcut(),
+            terminal_output,
+        ])
+    }
+
+    /// iced's theme: asked for by iced (see main.rs), a cheap clone of a shared one.
+    pub fn theme(&self) -> Theme {
+        self.iced_theme.clone()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        let c = &self.colors;
         let body: Element<'_, Message> = match &self.workspace {
             // No root yet, or it can't be read (moved, deleted): offer to pick one.
             Err(err) => {
                 let color = if self.root.is_some() {
-                    colors::DANGER
+                    c.danger
                 } else {
-                    colors::TEXT_MUTED
+                    c.text_muted
                 };
 
                 container(
@@ -931,7 +1397,7 @@ impl App {
                         .on_press(Message::ChooseRoot)
                         .height(layouts::PRIMARY_BUTTON_HEIGHT)
                         .padding([0.0, 16.0])
-                        .style(theme::primary_button),
+                        .style(theme::primary_button(c)),
                     ]
                     .align_x(Center),
                 )
@@ -946,13 +1412,24 @@ impl App {
                         container(self.sidebar(workspace))
                             .width(widths.sidebar)
                             .height(Fill),
-                        rule::vertical(1).style(theme::divider),
+                        rule::vertical(1).style(theme::divider(c)),
                         container(self.changes_panel())
                             .width(widths.changes)
                             .height(Fill)
-                            .style(|_| container::background(colors::SURFACE)),
-                        rule::vertical(1).style(theme::divider),
-                        container(self.diff_panel()).width(Fill).height(Fill),
+                            .style(theme::background(c.panel)),
+                        rule::vertical(1).style(theme::divider(c)),
+                        // The terminal's grab area lies over the diff and the terminal
+                        // too, as a second layer that's always there (empty while the
+                        // terminal isn't open), so the diff keeps its state, its scroll
+                        // offset, when the terminal opens or closes.
+                        stack![
+                            column![
+                                container(self.diff_panel()).width(Fill).height(Fill),
+                                self.terminal_panel(),
+                            ],
+                            self.terminal_handle(),
+                        ]
+                        .width(Fill),
                     ]
                     .height(Fill),
                     panels::handles(widths),
@@ -963,85 +1440,37 @@ impl App {
 
         let window = column![
             self.top_bar(),
-            rule::horizontal(1).style(theme::divider),
+            rule::horizontal(1).style(theme::divider(c)),
             body
         ];
 
-        // The toast floats over the window as a second layer, and while a divider is
+        // The toasts float over the window as a second layer, and while a divider is
         // dragged its overlay goes on top of everything. The window stays the first
         // layer either way, so its widgets keep their state (scroll offsets, the commit
-        // box's cursor) when a toast or a drag comes or goes.
+        // box's cursor) when the toasts or a drag come or go.
         let mut layers = stack![window].width(Fill).height(Fill);
-        if let Some(toast) = self.error_toast() {
-            layers = layers.push(toast);
+        if let Some(toasts) = self.toasts.view(c, self.now) {
+            layers = layers.push(toasts);
         }
-        if self.dragging.is_some() {
-            layers = layers.push(panels::drag_overlay());
+        if let Some((divider, _)) = self.dragging {
+            layers = layers.push(panels::drag_overlay(divider));
         }
         layers.into()
     }
 
-    /// The latest error, on a card in the bottom-right corner like VS Code's
-    /// notifications. It stays until its × is clicked or a newer error replaces it (see
-    /// `report`). A long message, like a hook's output, scrolls inside the card.
-    fn error_toast(&self) -> Option<Element<'_, Message>> {
-        let error = self.error.as_ref()?;
-
-        let message = scrollable(
-            container(text(error.to_string()).size(text_sizes::SMALL).width(Fill))
-                // Room for the scrollbar, which is drawn over the content.
-                .padding(Padding::ZERO.right(10.0)),
-        )
-        .direction(Direction::Vertical(theme::thin_scrollbar()))
-        .style(theme::scrollbar)
-        .width(Fill);
-
-        let card = container(
-            row![
-                // 2px down: centers the icon on the message's first line.
-                container(icon(
-                    icons::CIRCLE_ALERT,
-                    icon_sizes::BUTTON,
-                    colors::DANGER
-                ))
-                .padding(Padding::ZERO.top(2.0)),
-                message,
-                changes::icon_button(icons::X, Message::DismissError, false),
-            ]
-            .spacing(layouts::GAP),
-        )
-        .padding([10.0, 12.0])
-        .width(layouts::TOAST_WIDTH)
-        .max_height(layouts::TOAST_MAX_HEIGHT)
-        .style(theme::toast);
-
-        // `opaque`: in a stack, the mouse passes through to the layer below wherever the
-        // top layer has nothing interactive, so clicks on the message's text would land
-        // on whatever row is under the card. Outside the card they still do, on purpose.
-        Some(
-            container(opaque(card))
-                .align_right(Fill)
-                .align_bottom(Fill)
-                .padding(layouts::PANEL_PADDING_X)
-                .into(),
-        )
-    }
-
     fn top_bar(&self) -> Element<'_, Message> {
+        let c = &self.colors;
         let bar_button = |icon_bytes: &'static [u8], label: &'static str, message: Message| {
             button(
-                row![
-                    icon(icon_bytes, icon_sizes::BUTTON, colors::TEXT),
-                    text(label)
-                ]
-                .spacing(6)
-                .height(Fill)
-                .align_y(Center),
+                row![icon(icon_bytes, icon_sizes::BUTTON, c.text), text(label)]
+                    .spacing(6)
+                    .height(Fill)
+                    .align_y(Center),
             )
             .on_press(message)
             .height(layouts::BUTTON_HEIGHT)
             .padding([0.0, 12.0])
-            .style(theme::outline_button)
+            .style(theme::outline_button(c))
         };
 
         container(
@@ -1060,12 +1489,13 @@ impl App {
                     // Same size as the title: in a centered row, text of different sizes
                     // sits at different baselines (~0.8px apart for 16 vs 14 in Segoe UI).
                     .size(text_sizes::TITLE)
-                    .color(colors::TEXT_MUTED),
+                    .color(c.text_muted),
                 )
                 .on_press(Message::ChooseRoot)
                 .padding([4.0, 8.0])
-                .style(theme::list_row(false)),
+                .style(theme::list_row(c, false)),
                 space().width(Fill),
+                self.theme_button(),
                 bar_button(icons::DOWNLOAD, "Fetch all", Message::FetchAll),
                 bar_button(icons::ROTATE_CW, "Refresh", Message::Refresh),
             ]
@@ -1075,7 +1505,7 @@ impl App {
         .height(layouts::TOP_BAR_HEIGHT)
         .padding([0.0, layouts::PANEL_PADDING_X])
         .align_y(Center)
-        .style(|_| container::background(colors::SURFACE))
+        .style(theme::background(c.top_bar))
         .into()
     }
 
@@ -1102,7 +1532,7 @@ impl App {
             let base_is_configured = configured_base.is_some();
             let base = configured_base.or_else(|| repo.and_then(|repo| repo.default_base()));
             LoadedStatus {
-                status: worktree.status(),
+                status: worktree.status_with_merge(),
                 base: base.map(|base| {
                     let counts = worktree.ahead_behind(&base);
                     (base, counts)
@@ -1116,6 +1546,7 @@ impl App {
     /// Shows a status `load_status` read.
     fn apply_status(&mut self, loaded: LoadedStatus) {
         self.status = Some(loaded.status);
+        self.prefill_merge();
 
         // Keep the selected row's sidebar badges in sync with what was just loaded,
         // so stage/unstage/commit update the pill without a full rescan.
@@ -1132,15 +1563,68 @@ impl App {
         self.base_counts = match loaded.base {
             Some((base, Ok(counts))) => Some((base, counts)),
             Some((base, Err(_))) => {
-                // A configured base that doesn't resolve is a typo in the config;
-                // say so instead of quietly dropping the "from base" line.
+                // A configured base that doesn't resolve is a typo in the config: say
+                // so, instead of quietly treating every branch as unmerged.
                 if loaded.base_is_configured {
-                    self.base_error = Some(format!("Base `{base}` from the config not found"));
+                    let repo = self.selected_repo().map_or("", |repo| repo.name());
+                    self.base_error = Some(format!(
+                        "Base `{base}` for {repo} in config.toml's [bases] not found, so \
+                         Del. branch stays off"
+                    ));
                 }
                 None
             }
             None => None,
         };
+        // Told in a toast once per broken base, not on every refresh (each file change
+        // reads the status again), so closing the toast sticks. The Refresh button,
+        // which re-reads the config, forgets it, so a base still broken is told again.
+        if let Some(problem) = self.base_error.clone()
+            && self.reported_base_error.as_ref() != Some(&problem)
+        {
+            self.show_error(AppError::Message(problem.clone()));
+            self.reported_base_error = Some(problem);
+        }
+    }
+
+    /// Puts a merge's message (git's "Merge branch …") in the empty commit box, as VS
+    /// Code does, once per merge. When the selected worktree has no merge any more (it
+    /// was committed or aborted, or another worktree was selected), a message put there
+    /// that wasn't edited is taken out again.
+    fn prefill_merge(&mut self) {
+        let Some(Ok(status)) = &self.status else {
+            return;
+        };
+        match &status.merge {
+            Some(merge) => {
+                let done = self
+                    .merge_prefill
+                    .as_ref()
+                    .is_some_and(|(head, _)| *head == merge.head);
+                let text = self.commit_message.text();
+                // Another merge's message, unedited (another worktree mid-merge was
+                // selected): this one's takes its place.
+                let other_merge = self
+                    .merge_prefill
+                    .as_ref()
+                    .is_some_and(|(_, prefilled)| *prefilled == text);
+                let empty = text.trim().is_empty() || other_merge;
+                if !done && empty && !merge.message.is_empty() {
+                    self.commit_message = text_editor::Content::with_text(&merge.message);
+                    // As the box reads it back, which may differ from what was put in
+                    // (a trailing newline).
+                    let text = self.commit_message.text();
+                    self.merge_prefill = Some((merge.head.clone(), text));
+                }
+            }
+            None => {
+                if let Some((_, text)) = self.merge_prefill.take()
+                    && self.commit_message.text() == text
+                {
+                    self.commit_message = text_editor::Content::new();
+                }
+            }
+        }
     }
 
     /// Runs a git action that changes the selected worktree (stage, unstage...) in
@@ -1172,6 +1656,9 @@ impl App {
         };
 
         let entry = status.files.iter().find(|file| file.path == *path);
+        let conflicted = entry
+            .and_then(|file| file.conflict)
+            .map(|_| DiffSource::Conflicted);
         let staged = entry
             .and_then(|file| file.staged)
             .map(|_| DiffSource::Staged);
@@ -1179,9 +1666,12 @@ impl App {
             ChangeKind::Untracked => DiffSource::Untracked,
             _ => DiffSource::Unstaged,
         });
+        // A conflicted file has no other side, and once it's resolved it's on the staged
+        // side (or none, if it ended up as it was).
         let new_source = match source {
-            DiffSource::Staged => staged.or(unstaged),
-            DiffSource::Unstaged | DiffSource::Untracked => unstaged.or(staged),
+            DiffSource::Conflicted => conflicted.or(staged).or(unstaged),
+            DiffSource::Staged => staged.or(unstaged).or(conflicted),
+            DiffSource::Unstaged | DiffSource::Untracked => unstaged.or(staged).or(conflicted),
         };
 
         match new_source {
@@ -1270,6 +1760,22 @@ impl App {
         !self.collapsed.contains(section)
     }
 
+    /// How far open `section` is drawn now: 0 folded away, 1 open, and in between while
+    /// it folds.
+    fn fold(&self, section: &Section) -> f32 {
+        match self.folds.get(section) {
+            Some(animation) => animation.interpolate(0.0, 1.0, self.now),
+            None if self.is_open(section) => 1.0,
+            None => 0.0,
+        }
+    }
+
+    fn is_folding(&self) -> bool {
+        self.folds
+            .values()
+            .any(|animation| animation.is_animating(self.now))
+    }
+
     fn selected_worktree(&self) -> Option<&Worktree> {
         match (&self.selected_worktree_path, &self.workspace) {
             (Some(selected), Ok(workspace)) => workspace.find_worktree(selected),
@@ -1299,6 +1805,26 @@ fn removal_question(plan: &RemovalPlan) -> String {
         count => format!("{count} uncommitted changes"),
     };
     format!("{action} Its {changes} will be lost.\n\n{WARNING}")
+}
+
+/// What Fetch all confirms once it's through `repos` repos; nothing with none.
+fn fetched_message(repos: usize) -> Option<String> {
+    match repos {
+        0 => None,
+        1 => Some("Fetched 1 repo.".to_string()),
+        count => Some(format!("Fetched all {count} repos.")),
+    }
+}
+
+/// Asks before marking files resolved that still have conflicts in them, like VS Code.
+fn resolve_question(unresolved: &[String]) -> String {
+    match unresolved {
+        [path] => format!("{path} still has merge conflicts in it. Mark it resolved anyway?"),
+        files => format!(
+            "{} files still have merge conflicts in them. Mark them resolved anyway?",
+            files.len()
+        ),
+    }
 }
 
 /// The discard confirmation, saying exactly what the plan will lose.

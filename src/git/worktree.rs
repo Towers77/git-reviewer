@@ -1,4 +1,7 @@
-use crate::git::{Diff, DiffSource, GitError, status::Status};
+use crate::git::{
+    Diff, DiffSource, GitError,
+    status::{Merge, Status},
+};
 
 use super::Git;
 use std::path::Path;
@@ -103,6 +106,52 @@ impl Worktree {
         Ok(Status::parse(&output))
     }
 
+    /// `status`, plus the merge in progress, if any: for the selected worktree, whose
+    /// commit box and header show it. (The sidebar's statuses skip it: one more git
+    /// call per worktree on every rescan.)
+    pub fn status_with_merge(&self) -> Result<Status, GitError> {
+        let mut status = self.status()?;
+        status.merge = self.merge()?;
+        Ok(status)
+    }
+
+    /// The merge in progress, read from git's own files: there's one while `MERGE_HEAD`
+    /// exists. A worktree's are in its own folder inside the main `.git`, so git is
+    /// asked where they are; it gives a path relative to the worktree, or absolute.
+    fn merge(&self) -> Result<Option<Merge>, GitError> {
+        let output = self.git.run(&[
+            "rev-parse",
+            "--git-path",
+            "MERGE_HEAD",
+            "--git-path",
+            "MERGE_MSG",
+        ])?;
+        let mut paths = output.lines().map(|path| self.path().join(path));
+        let (Some(head_path), Some(message_path)) = (paths.next(), paths.next()) else {
+            return Err(GitError::CommandFailed(format!(
+                "Failed to read where the merge files are from: {output}"
+            )));
+        };
+
+        let head = match std::fs::read_to_string(head_path) {
+            Ok(head) => head,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let message = match std::fs::read_to_string(message_path) {
+            Ok(message) => message,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(Some(Merge::new(&head, &message)))
+    }
+
+    /// Stops the merge in progress and puts the worktree back as it was before it.
+    pub fn abort_merge(&self) -> Result<(), GitError> {
+        self.git.run(&["merge", "--abort"])?;
+        Ok(())
+    }
+
     /// The file's diff as the whole file with the changes inline. git is asked for so
     /// much context that one hunk spans the file (a file over a million lines would come
     /// back as a few hunks, which still parse; only the gaps between them go missing).
@@ -116,11 +165,46 @@ impl Worktree {
             ),
             DiffSource::Unstaged => Diff::parse(&self.git.run(&["diff", WHOLE_FILE, "--", path])?),
             DiffSource::Untracked => Diff::from_new_file(&std::fs::read(self.path().join(path))?),
+            // git's own diff of a conflicted file is a combined diff (`diff --cc`) of
+            // both sides against the file; what's useful is the file itself, as VS Code
+            // opens it. Deleted on both sides, or by hand while resolving, it's empty.
+            DiffSource::Conflicted => match std::fs::read(self.path().join(path)) {
+                Ok(content) => Diff::from_conflicted_file(&content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Diff::from_conflicted_file(&[])
+                }
+                Err(err) => return Err(err.into()),
+            },
         })
     }
 
+    /// Which of these conflicted files still have a conflict in them (a `<<<<<<<`
+    /// marker), to ask before marking them resolved, like VS Code.
+    pub fn files_with_conflicts(&self, paths: &[String]) -> Result<Vec<String>, GitError> {
+        let mut unresolved = Vec::new();
+        for path in paths {
+            if self.diff(path, DiffSource::Conflicted)?.has_conflicts() {
+                unresolved.push(path.clone());
+            }
+        }
+        Ok(unresolved)
+    }
+
+    /// Stages a file. For a conflicted file, that marks it resolved, as it is on disk
+    /// (and if it's gone from disk, resolved as deleted).
     pub fn stage(&self, path: &str) -> Result<(), GitError> {
-        self.git.run(&["add", "--", path])?;
+        self.stage_paths(&[path.to_string()])
+    }
+
+    /// Stages exactly these files, deletions included. Not `git add -A`, which would
+    /// also mark every conflicted file resolved, markers and all.
+    pub fn stage_paths(&self, paths: &[String]) -> Result<(), GitError> {
+        // In batches, to stay well under the OS's command-line length limit.
+        for batch in paths.chunks(100) {
+            let mut args = vec!["add", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            self.git.run(&args)?;
+        }
         Ok(())
     }
 
@@ -152,12 +236,6 @@ impl Worktree {
             args.extend(batch.iter().map(|(path, _)| path.as_str()));
             self.git.run(&args)?;
         }
-        Ok(())
-    }
-
-    /// Stages everything, untracked files and deletions included (VS Code's "Stage All Changes").
-    pub fn stage_all(&self) -> Result<(), GitError> {
-        self.git.run(&["add", "-A"])?;
         Ok(())
     }
 

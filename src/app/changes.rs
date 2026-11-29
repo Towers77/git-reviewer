@@ -18,39 +18,40 @@ use iced::widget::text::{LineHeight, Shaping};
 use iced::{Font, Radians, Rotation, Size, alignment};
 
 use super::file_icon::file_icon;
+use super::reveal::reveal;
+use super::sidebar::{badge, chip};
 use super::{App, DiscardScope, Message, RemoteOp, Removal, Section, empty_state};
 use crate::git::{ChangeKind, DiffSource, FileEntry, Status};
 use crate::theme::icons::{self, chevron, icon};
-use crate::theme::{self, colors, fonts, icon_sizes, layouts, text_sizes};
+use crate::theme::{self, Colors, fonts, icon_sizes, layouts, text_sizes};
 
 impl App {
     pub(super) fn changes_panel(&self) -> Element<'_, Message> {
+        let c = &self.colors;
         let status = match &self.status {
             // The selected worktree's status is on its way (see `App::load_status`).
             None if self.selected_worktree_path.is_some() => return space().into(),
             None => {
-                return empty_state("Select a worktree", colors::TEXT_MUTED)
+                return empty_state("Select a worktree", c.text_muted)
                     .center(Fill)
                     .into();
             }
             Some(Err(err)) => {
-                return empty_state(err.to_string(), colors::DANGER)
-                    .center(Fill)
-                    .into();
+                return empty_state(err.to_string(), c.danger).center(Fill).into();
             }
             Some(Ok(status)) => status,
         };
 
         column![
             self.changes_header(status),
-            rule::horizontal(1).style(theme::divider),
+            rule::horizontal(1).style(theme::divider(c)),
             self.commit_section(status),
-            rule::horizontal(1).style(theme::divider),
+            rule::horizontal(1).style(theme::divider(c)),
             scrollable(self.file_list(status))
                 .direction(Direction::Vertical(theme::thin_scrollbar()))
-                .style(theme::scrollbar)
+                .style(theme::scrollbar(c))
                 .height(Fill),
-            rule::horizontal(1).style(theme::divider),
+            rule::horizontal(1).style(theme::divider(c)),
             container(self.changes_footer(status))
                 .padding([layouts::PANEL_PADDING_Y, layouts::PANEL_PADDING_X]),
         ]
@@ -58,71 +59,99 @@ impl App {
     }
 
     fn changes_header<'a>(&'a self, status: &'a Status) -> Element<'a, Message> {
+        let c = &self.colors;
         let branch = status.branch.as_deref().unwrap_or("(detached)");
-        let upstream = status.upstream.as_ref().map(|u| u.name.as_str());
-        let repo_name = self.selected_repo().map(|repo| repo.name());
-        // Only shown when the base isn't the upstream itself, or it would repeat Sync's ↑↓.
-        let base_line = self
-            .base_counts
-            .as_ref()
-            .filter(|(base, _)| Some(base.as_str()) != upstream)
-            .map(|(base, (ahead, behind))| format!("↑{ahead} ↓{behind} from {base}"));
+        let repo = self.selected_repo();
 
-        // The repo and upstream go on their own line under the branch: side by side, a
-        // long branch took the whole width (a row hands out width left to right) and
-        // squeezed them away. On this line the repo comes first, so a long upstream is
-        // what gets cut. Pushed only when present: a `None` child would still take a gap.
-        let mut repo_line = row![].spacing(layouts::GAP).padding(Padding::ZERO.top(2.0));
-        if let Some(repo_name) = repo_name {
-            repo_line = repo_line.push(
-                ellipsized_text(repo_name)
+        // The branch, behind the repo's badge, then the repo under it. The upstream and
+        // the "from base" counts aren't shown: Sync's ↑↓ already tells the upstream's,
+        // and a broken base is told in the toast (see `apply_status`).
+        let mut branch_line = row![].spacing(layouts::GAP).align_y(Center);
+        if let Some(repo) = repo {
+            branch_line = branch_line.push(badge(c, repo.name(), self.repo_color(repo.path())));
+        }
+        // The branch takes what's left, so a long one ellipsizes before the button.
+        branch_line = branch_line.push(
+            container(
+                ellipsized_text(branch)
+                    .size(text_sizes::BRANCH)
+                    .font(fonts::UI_SEMIBOLD)
+                    .wrapping(Wrapping::None),
+            )
+            .width(Fill),
+        );
+        // The worktree's terminal, shown below the diff (see `terminal`).
+        branch_line = branch_line.push(icon_button(
+            c,
+            icons::TERMINAL,
+            Message::ToggleTerminal,
+            false,
+        ));
+
+        let mut header = column![branch_line].spacing(4);
+        if let Some(repo) = repo {
+            header = header.push(
+                ellipsized_text(repo.name())
                     .size(text_sizes::SMALL)
-                    .color(colors::TEXT_MUTED)
+                    .color(c.text_muted)
                     .wrapping(Wrapping::None),
             );
         }
-        if let Some(upstream) = upstream {
-            repo_line = repo_line.push(
-                ellipsized_text(upstream)
-                    .size(text_sizes::SMALL)
-                    .color(colors::TEXT_DIM)
-                    .wrapping(Wrapping::None),
+        // A merge in progress: what's being merged in, and a way out of it.
+        if let Some(merge) = &status.merge {
+            let abort = button(text("Abort").size(text_sizes::SMALL).center())
+                .on_press(Message::AbortMergeRequested)
+                .padding([2.0, 10.0])
+                .style(theme::danger_button(c));
+            header = header.push(
+                row![
+                    icon(icons::GIT_MERGE, icon_sizes::ROW, c.conflict),
+                    container(
+                        ellipsized_text(format!("Merging {}", merge.name))
+                            .size(text_sizes::SMALL)
+                            .color(c.conflict)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Fill),
+                    abort,
+                ]
+                .spacing(6)
+                .align_y(Center)
+                .padding(Padding::ZERO.top(6.0)),
             );
         }
-
-        column![
-            ellipsized_text(branch)
-                .size(text_sizes::BRANCH)
-                .font(fonts::UI_SEMIBOLD)
-                .wrapping(Wrapping::None),
-            repo_line,
-            // A broken base from the config takes the base line's place, in red.
-            match &self.base_error {
-                Some(problem) => Some(
-                    text(problem.as_str())
-                        .size(text_sizes::LABEL)
-                        .color(colors::DANGER)
-                ),
-                None => base_line
-                    .map(|line| { text(line).size(text_sizes::LABEL).color(colors::TEXT_DIM) }),
-            },
-        ]
-        .padding(Padding::from([layouts::PANEL_PADDING_Y, layouts::PANEL_PADDING_X]).top(14.0))
-        .into()
+        header
+            .padding(Padding::from([layouts::PANEL_PADDING_Y, layouts::PANEL_PADDING_X]).top(14.0))
+            .into()
     }
 
     fn commit_section<'a>(&'a self, status: &'a Status) -> Element<'a, Message> {
+        let c = &self.colors;
         let staged_count = status.files.iter().filter(|f| f.staged.is_some()).count();
         let unstaged_count = status.files.iter().filter(|f| f.unstaged.is_some()).count();
+        let conflicts = status.conflict_count();
+        let merging = status.merge.is_some();
         let counts = status.upstream.as_ref().and_then(|u| u.counts);
-        let can_commit = staged_count > 0 && !self.commit_message.is_empty();
+        // git refuses to commit while any file is still conflicted. A merge can be
+        // committed with nothing staged: resolved to exactly what was here before, it
+        // still records that the other branch was merged.
+        let can_commit =
+            (staged_count > 0 || merging) && conflicts == 0 && !self.commit_message.is_empty();
 
         // What the primary button shows and does, VS Code-style: Commit while there are
         // changes, then Sync while ahead/behind the upstream, Publish if there's none.
         // While a Sync/Publish runs it stays on that action, disabled, icon spinning.
+        // Conflicts left to resolve come first: until then, there's nothing to do.
         let (icon_bytes, title, counts_text, on_press) = match self.remote_op {
             Some((RemoteOp::Sync, _)) => (Some(icons::SYNC), "Sync changes", None, None),
             Some((RemoteOp::Publish, _)) => (Some(icons::SYNC), "Publish", None, None),
+            None if conflicts > 0 => (None, "Resolve conflicts to commit", None, None),
+            None if merging => (
+                Some(icons::CHECK),
+                "Commit merge",
+                None,
+                can_commit.then_some(Message::Commit),
+            ),
             None => match (staged_count, unstaged_count, counts) {
                 (1.., _, _) => (
                     Some(icons::CHECK),
@@ -147,9 +176,9 @@ impl App {
         // The icon isn't text, so the button style's text color doesn't reach it; it gets
         // the same color as the label by hand (see `theme::primary_button`).
         let icon_color = if on_press.is_some() {
-            colors::ON_PRIMARY
+            c.on_accent
         } else {
-            colors::TEXT_DIM
+            c.text_dim
         };
         // One turn per second since the operation started; 0 when idle.
         let angle = self
@@ -176,7 +205,7 @@ impl App {
 
         container(
             column![
-                theme::label("COMMIT MESSAGE"),
+                theme::label(c, "COMMIT MESSAGE"),
                 text_editor(&self.commit_message)
                     .placeholder(if cfg!(target_os = "macos") {
                         "Message (⌘+Enter to commit)"
@@ -187,12 +216,12 @@ impl App {
                     .key_binding(move |key_press| commit_shortcut(key_press, can_commit))
                     .padding([8.0, 10.0])
                     .height(layouts::COMMIT_BOX_HEIGHT)
-                    .style(theme::commit_input),
+                    .style(theme::commit_input(c)),
                 button(container(content).center(Fill))
                     .on_press_maybe(on_press)
                     .height(layouts::PRIMARY_BUTTON_HEIGHT)
                     .width(Fill)
-                    .style(theme::primary_button),
+                    .style(theme::primary_button(c)),
             ]
             .spacing(layouts::GAP),
         )
@@ -201,21 +230,29 @@ impl App {
     }
 
     fn file_list<'a>(&'a self, status: &'a Status) -> Element<'a, Message> {
+        let c = &self.colors;
         if status.files.is_empty() {
-            return empty_state("No changes in this worktree", colors::TEXT_MUTED)
-                .center_x(Fill)
-                .into();
+            // Resolved to exactly what was here before: the merge still needs its commit.
+            let message = if status.merge.is_some() {
+                "No changes left. Commit the merge to finish it."
+            } else {
+                "No changes in this worktree"
+            };
+            return empty_state(message, c.text_muted).center_x(Fill).into();
         }
 
-        // One group per side of the index; like VS Code, an empty group isn't shown,
-        // and a collapsed one shows just its header.
+        // One group for the conflicted files, then one per side of the index, as in VS
+        // Code; an empty group isn't shown, and a collapsed one shows just its header.
         let group = |title: &str, section: Section| -> Option<Element<'a, Message>> {
-            let staged = section == Section::Staged;
-            let files: Vec<(&FileEntry, ChangeKind)> = status
+            let files: Vec<(&FileEntry, RowKind)> = status
                 .files
                 .iter()
                 .filter_map(|file| {
-                    let kind = if staged { file.staged } else { file.unstaged }?;
+                    let kind = match section {
+                        Section::Merge => file.conflict.map(|_| RowKind::Conflicted),
+                        Section::Staged => file.staged.map(RowKind::Staged),
+                        _ => file.unstaged.map(RowKind::Unstaged),
+                    }?;
                     Some((file, kind))
                 })
                 .collect();
@@ -223,23 +260,50 @@ impl App {
                 return None;
             }
 
-            let open = self.is_open(&section);
+            let header_actions = match section {
+                Section::Merge => {
+                    let paths = files.iter().map(|(file, _)| file.path.clone()).collect();
+                    row![icon_button(
+                        c,
+                        icons::PLUS,
+                        Message::ResolveRequested(paths),
+                        false
+                    )]
+                }
+                Section::Staged => row![icon_button(c, icons::MINUS, Message::UnstageAll, false)],
+                _ => row![
+                    icon_button(
+                        c,
+                        icons::DISCARD,
+                        Message::DiscardRequested(DiscardScope::All),
+                        false
+                    ),
+                    icon_button(c, icons::PLUS, Message::StageAll, false),
+                ],
+            };
+
+            let shown = self.fold(&section);
             let mut group = column![section_header(
-                format!("{title} · {}", files.len()),
+                c,
+                title,
+                files.len(),
                 section,
-                open
+                shown,
+                header_actions
             )];
-            if open {
+            // Built while any of it shows, folding included.
+            if shown > 0.0 {
                 let rows = files
                     .into_iter()
-                    .map(|(file, kind)| self.file_row(file, kind, staged));
-                group = group.push(column(rows).spacing(1));
+                    .map(|(file, kind)| self.file_row(file, kind));
+                group = group.push(reveal(column(rows).spacing(1), shown));
             }
             Some(group.into())
         };
 
         // `flatten` drops hidden groups, so a lone group gets no stray SECTION_GAP.
         let groups = [
+            group("MERGE CHANGES", Section::Merge),
             group("STAGED CHANGES", Section::Staged),
             group("CHANGES", Section::Changes),
         ]
@@ -251,18 +315,13 @@ impl App {
             .into()
     }
 
-    fn file_row<'a>(
-        &'a self,
-        file: &'a FileEntry,
-        kind: ChangeKind,
-        staged: bool,
-    ) -> Element<'a, Message> {
-        let source = if staged {
-            DiffSource::Staged
-        } else if kind == ChangeKind::Untracked {
-            DiffSource::Untracked
-        } else {
-            DiffSource::Unstaged
+    fn file_row<'a>(&'a self, file: &'a FileEntry, kind: RowKind) -> Element<'a, Message> {
+        let c = &self.colors;
+        let source = match kind {
+            RowKind::Conflicted => DiffSource::Conflicted,
+            RowKind::Staged(_) => DiffSource::Staged,
+            RowKind::Unstaged(ChangeKind::Untracked) => DiffSource::Untracked,
+            RowKind::Unstaged(_) => DiffSource::Unstaged,
         };
         let is_selected = self
             .selected_file
@@ -270,26 +329,48 @@ impl App {
             .is_some_and(|(path, selected_source)| {
                 *path == file.path && *selected_source == source
             });
-        // VS Code's order: discard first, then stage; a staged file can only be unstaged.
-        let actions = if staged {
-            row![icon_button(
+        // VS Code's order: discard first, then stage; a staged file can only be unstaged,
+        // and a conflicted one only marked resolved (staged).
+        let actions = match kind {
+            RowKind::Conflicted => row![icon_button(
+                c,
+                icons::PLUS,
+                Message::ResolveRequested(vec![file.path.clone()]),
+                is_selected,
+            )],
+            RowKind::Staged(_) => row![icon_button(
+                c,
                 icons::MINUS,
                 Message::Unstage(file.path.clone()),
                 is_selected,
-            )]
-        } else {
-            let discard = DiscardScope::File {
-                path: file.path.clone(),
-                untracked: kind == ChangeKind::Untracked,
-            };
-            row![
-                icon_button(
-                    icons::DISCARD,
-                    Message::DiscardRequested(discard),
-                    is_selected
-                ),
-                icon_button(icons::PLUS, Message::Stage(file.path.clone()), is_selected),
-            ]
+            )],
+            RowKind::Unstaged(change) => {
+                let discard = DiscardScope::File {
+                    path: file.path.clone(),
+                    untracked: change == ChangeKind::Untracked,
+                };
+                row![
+                    icon_button(
+                        c,
+                        icons::DISCARD,
+                        Message::DiscardRequested(discard),
+                        is_selected
+                    ),
+                    icon_button(
+                        c,
+                        icons::PLUS,
+                        Message::Stage(file.path.clone()),
+                        is_selected
+                    ),
+                ]
+            }
+        };
+        let (letter, letter_color) = match kind {
+            // VS Code's letter for every kind of conflict.
+            RowKind::Conflicted => ('!', c.conflict),
+            RowKind::Staged(change) | RowKind::Unstaged(change) => {
+                (change.to_code(), kind_color(c, change))
+            }
         };
         let (dir, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
 
@@ -301,7 +382,7 @@ impl App {
             container(
                 ellipsized_text(dir)
                     .size(text_sizes::SMALL)
-                    .color(colors::TEXT_DIM)
+                    .color(c.text_dim)
                     .wrapping(Wrapping::None),
             )
             .width(Fill)
@@ -316,9 +397,9 @@ impl App {
             row![
                 file_icon(&file.path),
                 container(name_and_dir).width(Fill),
-                text(kind.to_code().to_string())
+                text(letter.to_string())
                     .font(fonts::UI_SEMIBOLD)
-                    .color(kind_color(kind))
+                    .color(letter_color)
                     .width(STATUS_LETTER_WIDTH)
                     .align_x(Horizontal::Center),
             ]
@@ -333,15 +414,11 @@ impl App {
         .width(Fill)
         .height(layouts::LIST_ROW_HEIGHT)
         .padding([0.0, 8.0])
-        .style(theme::list_row(is_selected));
+        .style(theme::list_row(c, is_selected));
 
-        // While hovered the row is HOVER (or SELECTED, which wins); the actions sit on a
-        // patch of that same color so the name slides under them, like VS Code.
-        let row_color = if is_selected {
-            colors::SELECTED
-        } else {
-            colors::HOVER
-        };
+        // While hovered the row is `hover` (or `selected`, which wins); the actions sit on
+        // a patch of that same color so the name slides under them, like VS Code.
+        let row_color = if is_selected { c.selected } else { c.hover };
 
         // The buttons stop just short of the status letter, which stays visible, like
         // VS Code: row padding + letter + a small gap from the right edge.
@@ -350,6 +427,7 @@ impl App {
     }
 
     fn changes_footer<'a>(&'a self, status: &'a Status) -> Element<'a, Message> {
+        let c = &self.colors;
         let worktree_removable = !self.selected_worktree().is_some_and(|w| w.is_main());
         // Deliberate deviation from VS Code: only offer to delete branches with nothing
         // unmerged into the base (no base known → let `git branch -d` decide).
@@ -367,7 +445,7 @@ impl App {
                 .on_press_maybe(enabled.then_some(Message::RemovalRequested(removal)))
                 .height(layouts::BUTTON_HEIGHT)
                 .width(Fill)
-                .style(theme::danger_button)
+                .style(theme::danger_button(c))
         };
 
         row![
@@ -437,36 +515,51 @@ fn commit_shortcut(key_press: KeyPress, can_commit: bool) -> Option<Binding<Mess
     Binding::from_key_press(key_press)
 }
 
-/// "STAGED CHANGES · 3" behind a chevron, with its stage-all / unstage-all buttons on
-/// the right. Clicking anywhere else on it folds the group away or opens it again.
-fn section_header<'a>(title: String, section: Section, open: bool) -> Element<'a, Message> {
-    let actions = if section == Section::Staged {
-        row![icon_button(icons::MINUS, Message::UnstageAll, false)]
-    } else {
-        row![
-            icon_button(
-                icons::DISCARD,
-                Message::DiscardRequested(DiscardScope::All),
-                false
-            ),
-            icon_button(icons::PLUS, Message::StageAll, false),
-        ]
+/// What a file row is, by the group it's in: a conflicted file, or a file's staged or
+/// unstaged change.
+#[derive(Debug, Clone, Copy)]
+enum RowKind {
+    Conflicted,
+    Staged(ChangeKind),
+    Unstaged(ChangeKind),
+}
+
+/// "STAGED CHANGES" and its file count in a chip (peach for merge changes, green for
+/// staged, yellow for changes) behind a chevron, with the group's `actions` (stage all,
+/// unstage all...) on the right. Clicking anywhere else on it folds the group away or
+/// opens it again.
+fn section_header<'a>(
+    c: &Colors,
+    title: &str,
+    count: usize,
+    section: Section,
+    shown: f32,
+    actions: Row<'a, Message>,
+) -> Element<'a, Message> {
+    let (chip_color, chip_background) = match section {
+        Section::Merge => (c.conflict, c.conflict_chip),
+        Section::Staged => (c.added, c.added_chip),
+        _ => (c.modified, c.modified_chip),
     };
 
     let title = button(
-        row![chevron(open), theme::label(&title),]
-            .spacing(6)
-            .height(Fill)
-            .align_y(Center),
+        row![
+            chevron(c, shown),
+            theme::label(c, title),
+            chip(count, chip_color, chip_background),
+        ]
+        .spacing(6)
+        .height(Fill)
+        .align_y(Center),
     )
     .on_press(Message::ToggleSection(section))
     .width(Fill)
     .height(layouts::LIST_ROW_HEIGHT)
     .padding([0.0, 8.0])
-    .style(theme::list_row(false));
+    .style(theme::list_row(c, false));
 
-    // The header is hovered whenever its actions show, so they sit on HOVER too.
-    hover(title, hover_actions(actions, colors::HOVER, 4.0))
+    // The header is hovered whenever its actions show, so they sit on `hover` too.
+    hover(title, hover_actions(actions, c.hover, 4.0))
 }
 
 /// The status letter column at the right end of a file row (wide enough for a
@@ -504,15 +597,17 @@ fn hover_actions<'a>(
 }
 
 /// A small square button holding a row-size icon (24px around 15px). `on_selected_row`
-/// picks a hover color that still shows on the selected row's blue.
+/// picks a hover color that still shows on the selected row's accent.
 pub(super) fn icon_button<'a>(
+    c: &Colors,
     bytes: &'static [u8],
     message: Message,
     on_selected_row: bool,
 ) -> Button<'a, Message> {
     sized_icon_button(
+        c,
         bytes,
-        message,
+        Some(message),
         on_selected_row,
         layouts::ICON_BUTTON,
         icon_sizes::ROW,
@@ -520,9 +615,11 @@ pub(super) fn icon_button<'a>(
 }
 
 /// `icon_button` at another size: a `size`-square button holding an `icon_size` icon.
+/// With no `on_press` it's disabled, and its icon is faded.
 pub(super) fn sized_icon_button<'a>(
+    c: &Colors,
     bytes: &'static [u8],
-    message: Message,
+    on_press: Option<Message>,
     on_selected_row: bool,
     size: f32,
     icon_size: f32,
@@ -533,8 +630,14 @@ pub(super) fn sized_icon_button<'a>(
     let before = ((size - icon_size) / 2.0).floor();
     let after = size - icon_size - before;
 
-    button(icon(bytes, icon_size, colors::TEXT_MUTED))
-        .on_press(message)
+    // Faded here: the disabled style (`theme::icon_button`) fades the button's text
+    // color, but an icon has its own color, which that doesn't reach. By half, as there.
+    // With `opacity`, not the color's alpha: iced draws an SVG in its color's red, green
+    // and blue only (checked in iced_wgpu's and iced_tiny_skia's SVG rasterizing).
+    let opacity: f32 = if on_press.is_some() { 1.0 } else { 0.5 };
+
+    button(icon(bytes, icon_size, c.text_muted).opacity(opacity))
+        .on_press_maybe(on_press)
         .width(size)
         .height(size)
         .padding(Padding {
@@ -543,17 +646,17 @@ pub(super) fn sized_icon_button<'a>(
             right: after,
             bottom: after,
         })
-        .style(theme::icon_button(on_selected_row))
+        .style(theme::icon_button(c, on_selected_row))
 }
 
-fn kind_color(kind: ChangeKind) -> Color {
+fn kind_color(c: &Colors, kind: ChangeKind) -> Color {
     match kind {
-        ChangeKind::Added => colors::ADDED,
-        ChangeKind::Renamed => colors::RENAMED,
-        ChangeKind::Copied => colors::ADDED,
-        ChangeKind::Modified => colors::MODIFIED,
-        ChangeKind::Deleted => colors::DANGER,
-        ChangeKind::TypeChanged => colors::MODIFIED,
-        ChangeKind::Untracked => colors::ADDED,
+        ChangeKind::Added => c.added,
+        ChangeKind::Renamed => c.renamed,
+        ChangeKind::Copied => c.added,
+        ChangeKind::Modified => c.modified,
+        ChangeKind::Deleted => c.deleted,
+        ChangeKind::TypeChanged => c.modified,
+        ChangeKind::Untracked => c.added,
     }
 }

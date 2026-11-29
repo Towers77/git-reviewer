@@ -1,43 +1,15 @@
 use iced::{
     Border, Color, Shadow, Theme, Vector,
     theme::Palette,
-    widget::{Row, button, container, rule, scrollable, text, text_editor},
+    widget::{Row, button, container, rule, scrollable, text, text_editor, text_input},
 };
 
-pub mod colors {
-    use iced::{Color, color};
+pub mod palette;
 
-    pub const BACKGROUND: Color = color!(0x18191c);
-    pub const SURFACE: Color = color!(0x1f2023);
-    pub const SIDEBAR: Color = color!(0x1c1d20);
-    pub const BORDER: Color = color!(0x2e2f34);
-    pub const CONTROL_BORDER: Color = color!(0x36373d);
-    pub const TAG_BORDER: Color = color!(0x44464d);
-    pub const HOVER: Color = color!(0x26272b);
-    pub const SELECTED: Color = color!(0x2a3550);
-    /// A button hovered on top of a SELECTED row: the same blue, a step lighter.
-    pub const SELECTED_HOVER: Color = color!(0x3a4a70);
-    pub const FOCUS: Color = color!(0x5b9bff);
-    pub const TEXT: Color = color!(0xe6e6e9);
-    pub const TEXT_MUTED: Color = color!(0xa1a3ab);
-    pub const TEXT_DIM: Color = color!(0x8b8e97);
-    pub const LINE_NUMBER: Color = color!(0x6f727b);
-    pub const PILL: Color = color!(0x3a3b41);
-    pub const SCROLLBAR_HOVER: Color = color!(0x4a4c53);
-    pub const PRIMARY: Color = color!(0x3d7be0);
-    /// Text and icons on PRIMARY buttons: the app's dark background, not white.
-    pub const ON_PRIMARY: Color = BACKGROUND;
-    pub const DANGER: Color = color!(0xf0857a);
-    pub const DANGER_BORDER: Color = color!(0x5a3a37);
-    pub const MODIFIED: Color = color!(0xe5b567);
-    pub const ADDED: Color = color!(0x7cc48a);
-    pub const RENAMED: Color = color!(0x6fb3e8);
-    pub const DELETED: Color = DANGER;
-    pub const ADDED_TINT: Color = color!(0x7cc48a, 0.13);
-    pub const REMOVED_TINT: Color = color!(0xf0857a, 0.13);
-    pub const ADDED_GUTTER: Color = color!(0x252f2a);
-    pub const REMOVED_GUTTER: Color = color!(0x342728);
-}
+/// The colors are worked out at runtime from the user's theme (see `palette`). `App`
+/// owns them, and every style function here takes them: each copies the few colors it
+/// needs into the closure it returns (`use<>`: the closure doesn't borrow them).
+pub use palette::Colors;
 
 // Everything is 2px above the mockup's sizes (asked for 2026-11-21: easier to read on
 // a QHD monitor). The mockup's were 13 / 14 / 15 / 12 / 11 / 10.
@@ -48,6 +20,8 @@ pub mod text_sizes {
     pub const SMALL: f32 = 14.0;
     pub const LABEL: f32 = 13.0;
     pub const TAG: f32 = 12.0;
+    /// A repo badge's initials.
+    pub const BADGE: f32 = 10.0;
 }
 
 /// UI icon sizes, also 2px above the mockup. Odd sizes put a 24-unit icon's centre lines
@@ -61,16 +35,11 @@ pub mod icon_sizes {
     pub const CHEVRON: f32 = 14.0;
     /// The diff's loading spinner.
     pub const SPINNER: f32 = 24.0;
-    /// The sidebar's archive/unarchive buttons (in a `layouts::SIDEBAR_ICON_BUTTON`).
+    /// The sidebar's ⋯ and unarchive buttons (in a `layouts::SIDEBAR_ICON_BUTTON`).
     pub const SIDEBAR_BUTTON: f32 = 14.0;
 }
 
 pub mod layouts {
-    // `Pixels` only appears in the Windows-tuned tag/pill line heights below.
-    #[cfg(target_os = "windows")]
-    use iced::Pixels;
-    use iced::{Padding, widget::text::LineHeight};
-
     // Bars and panels
     pub const TOP_BAR_HEIGHT: f32 = 48.0;
     // Panel widths: draggable (see app/panels.rs), from these defaults down to these
@@ -88,9 +57,37 @@ pub mod layouts {
     pub const BUTTON_HEIGHT: f32 = 32.0;
     pub const PRIMARY_BUTTON_HEIGHT: f32 = 34.0;
     pub const ICON_BUTTON: f32 = 24.0;
-    /// The sidebar's archive/unarchive buttons: smaller, like VS Code's tree-row actions,
+    /// The sidebar's ⋯ and unarchive buttons: smaller, like VS Code's tree-row actions,
     /// so they fit the repo rows without making them taller.
     pub const SIDEBAR_ICON_BUTTON: f32 = 20.0;
+    /// A repo's badge (its initials on its color): wider than tall, for two letters.
+    pub const BADGE_WIDTH: f32 = 24.0;
+    pub const BADGE_HEIGHT: f32 = 18.0;
+    /// Room under a badge's initials, which lifts them: measured on Windows (screenshot,
+    /// counting pixel rows), Segoe UI Bold's caps at 10px are 7 rows, centered at 6 rows
+    /// above and 5 below. An odd height can't split evenly in 18, so this makes it 5 and
+    /// 6: a hair high, like the count chips' digits (4 and 5, as they are), which reads
+    /// as centered. Not measured on macOS, so left alone there.
+    #[cfg(target_os = "windows")]
+    pub const BADGE_TEXT_LIFT: f32 = 2.0;
+    #[cfg(not(target_os = "windows"))]
+    pub const BADGE_TEXT_LIFT: f32 = 0.0;
+    /// Count chips (the sidebar's change counts): a fixed height, text centered in it.
+    pub const CHIP_HEIGHT: f32 = 18.0;
+    /// The repo menu, and its color swatches (a ring around a dot when picked).
+    pub const REPO_MENU_WIDTH: f32 = 232.0;
+    pub const SWATCH: f32 = 26.0;
+    pub const SWATCH_GAP: f32 = 4.0;
+    /// The repo menu's Archive item.
+    pub const MENU_ITEM_HEIGHT: f32 = 30.0;
+    /// The theme menu: wide enough for "Macchiato" on its preset button, one of five.
+    pub const THEME_MENU_WIDTH: f32 = 372.0;
+    pub const PRESET_HEIGHT: f32 = 34.0;
+    /// The square showing a hex field's color, beside it.
+    pub const COLOR_BOX: f32 = 20.0;
+    /// The Custom accent's label, and its hex field.
+    pub const CUSTOM_LABEL_WIDTH: f32 = 70.0;
+    pub const CUSTOM_HEX_WIDTH: f32 = 110.0;
     /// File rows and section headers in the changes list.
     pub const LIST_ROW_HEIGHT: f32 = 32.0;
     /// Catppuccin's file icons are drawn on a 16px grid; any other size blurs their
@@ -108,6 +105,20 @@ pub mod layouts {
     /// (other lines are measured: see `app::diff::code_width`).
     pub const DIFF_CHAR_WIDTH: f32 = 1200.0 / 1950.0 * super::text_sizes::SMALL;
     pub const DIFF_HEADER_HEIGHT: f32 = 48.0;
+    /// The terminal panel's bar (its name, hide and end), as tall as VS Code's.
+    pub const TERMINAL_BAR_HEIGHT: f32 = 35.0;
+    /// The terminal's text size: the diff's 14, nudged so a Fira Code character is a
+    /// whole 9 pixels wide (its advance is 1200/1950 em, see `DIFF_CHAR_WIDTH`).
+    /// iced_term rounds its character cells down to whole pixels, so at 14 (8.6px)
+    /// every character sat 0.6px into the next one and the text looked squeezed. A hair
+    /// over the exact 14.625, so measuring can't land just under 9 and round to 8.
+    pub const TERMINAL_TEXT_SIZE: f32 = 14.63;
+    /// The terminal panel's height, its divider and bar included: until it's dragged,
+    /// and the least it's dragged to (the bar and about four lines of the shell).
+    pub const TERMINAL_DEFAULT_HEIGHT: f32 = 300.0;
+    pub const TERMINAL_MIN_HEIGHT: f32 = 110.0;
+    /// The least the terminal leaves the diff above it: its header and about four lines.
+    pub const DIFF_MIN_HEIGHT: f32 = 140.0;
     // Error toast: a long message (e.g. a hook's output) scrolls inside it past this height.
     pub const TOAST_WIDTH: f32 = 420.0;
     pub const TOAST_MAX_HEIGHT: f32 = 240.0;
@@ -124,60 +135,27 @@ pub mod layouts {
     /// The sidebar's Archived list scrolls past this height (about six rows), so an
     /// open list never takes over the repos above it.
     pub const ARCHIVED_LIST_MAX_HEIGHT: f32 = 180.0;
+}
 
-    // Sidebar tags ("main", "gone"): the label's line box and the padding around it,
-    // chosen so the lowercase letters sit centered between the borders. Segoe UI's line
-    // box keeps tall room above the letters (for accents), which put them 2px low, with
-    // the "g" touching the bottom border; so on Windows the box is shortened and the
-    // room moved below it. Same outer height either way. Measured by rendering the tags
-    // and counting pixels: 5px above and 5px below the letters' body on Windows. Inter
-    // sits centered with the defaults; San Francisco's metrics are close to Inter's.
-    #[cfg(target_os = "windows")]
-    pub const TAG_LINE_HEIGHT: LineHeight = LineHeight::Absolute(Pixels(13.0));
-    #[cfg(target_os = "windows")]
-    pub const TAG_PADDING: Padding = Padding {
-        top: 1.0,
-        right: 5.0,
-        bottom: 4.0,
-        left: 5.0,
-    };
-    #[cfg(not(target_os = "windows"))]
-    pub const TAG_LINE_HEIGHT: LineHeight = LineHeight::Relative(1.3);
-    #[cfg(not(target_os = "windows"))]
-    pub const TAG_PADDING: Padding = Padding {
-        top: 1.0,
-        right: 5.0,
-        bottom: 1.0,
-        left: 5.0,
-    };
+/// How things open and close: quick, easing in and out.
+pub mod motion {
+    use std::time::Duration;
 
-    // The sidebar's change-count pill: the same Segoe UI effect put its digits 1px low
-    // (6px above, 4px below); this gives 5 and 5 at the same height, measured the same
-    // way. Not measured on macOS yet: Inter showed the opposite (1px high).
-    #[cfg(target_os = "windows")]
-    pub const PILL_LINE_HEIGHT: LineHeight = LineHeight::Absolute(Pixels(14.0));
-    #[cfg(target_os = "windows")]
-    pub const PILL_PADDING: Padding = Padding {
-        top: 2.0,
-        right: 6.0,
-        bottom: 3.0,
-        left: 6.0,
-    };
-    #[cfg(not(target_os = "windows"))]
-    pub const PILL_LINE_HEIGHT: LineHeight = LineHeight::Relative(1.3);
-    #[cfg(not(target_os = "windows"))]
-    pub const PILL_PADDING: Padding = Padding {
-        top: 1.0,
-        right: 6.0,
-        bottom: 1.0,
-        left: 6.0,
-    };
+    use iced::animation::Easing;
+
+    pub const DURATION: Duration = Duration::from_millis(180);
+    /// A plain ease-in-out (a sine curve, close to CSS's `ease-in-out`): it never runs
+    /// past either end.
+    pub const EASING: Easing = Easing::EaseInOut;
 }
 
 pub mod radii {
     pub const CONTROL: f32 = 6.0;
     pub const TAG: f32 = 4.0;
-    pub const PILL: f32 = 9.0;
+    pub const BADGE: f32 = 5.0;
+    /// Half a chip's height: round ends.
+    pub const CHIP: f32 = 9.0;
+    pub const MENU: f32 = 8.0;
 }
 
 /// The same fonts VS Code uses: the system UI font for everything, and Fira Code (his
@@ -200,6 +178,11 @@ pub mod fonts {
         weight: Weight::Semibold,
         ..UI
     };
+    /// Only for the small text in badges and chips, which reads thin at semibold.
+    pub const UI_BOLD: Font = Font {
+        weight: Weight::Bold,
+        ..UI
+    };
     /// Bundled (assets/fonts, OFL). Only for the diff, where columns must line up;
     /// everything else uses UI, so rows never mix two fonts' vertical metrics.
     pub const MONO: Font = Font::with_name("Fira Code");
@@ -207,7 +190,7 @@ pub mod fonts {
 
 pub mod icons {
     use iced::{
-        Color,
+        Color, Radians, Rotation,
         widget::{Svg, svg},
     };
 
@@ -216,22 +199,41 @@ pub mod icons {
     pub const CHECK: &[u8] = include_bytes!("../assets/icons/check.svg");
     pub const SYNC: &[u8] = include_bytes!("../assets/icons/sync.svg");
     pub const DISCARD: &[u8] = include_bytes!("../assets/icons/discard.svg");
-    pub const CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
     pub const CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.svg");
     pub const GIT_BRANCH: &[u8] = include_bytes!("../assets/icons/git-branch.svg");
+    /// The branch icon with its curve cut: a worktree whose upstream is gone.
+    pub const GIT_BRANCH_BROKEN: &[u8] = include_bytes!("../assets/icons/git-branch-broken.svg");
+    /// A repo's main worktree, like VS Code's repository icon.
+    pub const BOOK_CHECK: &[u8] = include_bytes!("../assets/icons/book-check.svg");
+    pub const ELLIPSIS: &[u8] = include_bytes!("../assets/icons/ellipsis.svg");
+    pub const PALETTE: &[u8] = include_bytes!("../assets/icons/palette.svg");
     pub const MINUS: &[u8] = include_bytes!("../assets/icons/minus.svg");
     pub const PLUS: &[u8] = include_bytes!("../assets/icons/plus.svg");
     pub const ROTATE_CW: &[u8] = include_bytes!("../assets/icons/rotate-cw.svg");
     pub const CIRCLE_ALERT: &[u8] = include_bytes!("../assets/icons/circle-alert.svg");
+    pub const CIRCLE_CHECK: &[u8] = include_bytes!("../assets/icons/circle-check.svg");
     pub const X: &[u8] = include_bytes!("../assets/icons/x.svg");
     pub const SPINNER: &[u8] = include_bytes!("../assets/icons/spinner.svg");
     pub const ARCHIVE: &[u8] = include_bytes!("../assets/icons/archive.svg");
     pub const UNARCHIVE: &[u8] = include_bytes!("../assets/icons/archive-restore.svg");
+    /// The diff header's previous / next change buttons.
+    pub const ARROW_UP: &[u8] = include_bytes!("../assets/icons/arrow-up.svg");
+    pub const ARROW_DOWN: &[u8] = include_bytes!("../assets/icons/arrow-down.svg");
+    /// The changes header's "Merging …" line.
+    pub const GIT_MERGE: &[u8] = include_bytes!("../assets/icons/git-merge.svg");
+    /// The changes header's button that opens the worktree's terminal.
+    pub const TERMINAL: &[u8] = include_bytes!("../assets/icons/terminal.svg");
+    /// The terminal panel's hide button, and its show button while it's hidden.
+    pub const CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+    pub const CHEVRON_UP: &[u8] = include_bytes!("../assets/icons/chevron-up.svg");
 
-    /// A foldable section's chevron: down while it's open, right while it's collapsed.
-    pub fn chevron<'a>(open: bool) -> Svg<'a> {
-        let bytes = if open { CHEVRON_DOWN } else { CHEVRON_RIGHT };
-        icon(bytes, super::icon_sizes::CHEVRON, super::colors::TEXT_MUTED)
+    /// A foldable section's chevron: pointing right while it's folded away (`shown` 0),
+    /// turning down as it opens (1), along with the fold's animation.
+    pub fn chevron<'a>(c: &super::Colors, shown: f32) -> Svg<'a> {
+        // One icon turned, rather than a down and a right one, so it can turn in steps.
+        let angle = Radians(shown * std::f32::consts::FRAC_PI_2);
+        icon(CHEVRON_RIGHT, super::icon_sizes::CHEVRON, c.text_muted)
+            .rotation(Rotation::Floating(angle))
     }
 
     pub fn icon<'a>(bytes: &'static [u8], size: f32, color: Color) -> Svg<'a> {
@@ -247,83 +249,95 @@ pub mod icons {
 /// the setting on), so each character is its own text, in a row spaced `LABEL_TRACKING`
 /// apart. That drops kerning, which spaced capitals don't need: measured, the
 /// characters' widths add up exactly to the whole label's, spaces included.
-pub fn label<'a, Message: 'a>(content: &str) -> Row<'a, Message> {
+pub fn label<'a, Message: 'a>(c: &Colors, content: &str) -> Row<'a, Message> {
     Row::with_children(content.chars().map(|character| {
         text(character.to_string())
             .size(text_sizes::LABEL)
             .font(fonts::UI_SEMIBOLD)
-            .color(colors::TEXT_MUTED)
+            .color(c.text_muted)
             .into()
     }))
     .spacing(layouts::LABEL_TRACKING)
 }
 
-pub fn divider(theme: &Theme) -> rule::Style {
-    rule::Style {
-        color: colors::BORDER,
+pub fn divider(c: &Colors) -> impl Fn(&Theme) -> rule::Style + use<> {
+    let color = c.border;
+    move |theme| rule::Style {
+        color,
         ..rule::default(theme)
     }
 }
 
-pub fn outline_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: None,
-        text_color: colors::TEXT,
-        border: Border {
-            color: colors::CONTROL_BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        ..button::Style::default()
-    };
+pub fn outline_button(c: &Colors) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (text, border, hover) = (c.text, c.control_border, c.hover);
+    move |_, status| {
+        let base = button::Style {
+            background: None,
+            text_color: text,
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: radii::CONTROL.into(),
+            },
+            ..button::Style::default()
+        };
 
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered | button::Status::Pressed => base.with_background(colors::HOVER),
-        button::Status::Disabled => dimmed(base),
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed => base.with_background(hover),
+            button::Status::Disabled => dimmed(base),
+        }
     }
 }
 
-pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: None,
-        text_color: colors::DANGER,
-        border: Border {
-            color: colors::DANGER_BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        ..button::Style::default()
-    };
+pub fn danger_button(c: &Colors) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (danger, border, hover) = (c.danger, c.danger_border, c.hover);
+    move |_, status| {
+        let base = button::Style {
+            background: None,
+            text_color: danger,
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: radii::CONTROL.into(),
+            },
+            ..button::Style::default()
+        };
 
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered | button::Status::Pressed => base.with_background(colors::HOVER),
-        button::Status::Disabled => dimmed(base),
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed => base.with_background(hover),
+            button::Status::Disabled => dimmed(base),
+        }
     }
 }
 
-pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(colors::PRIMARY.into()),
-        text_color: colors::ON_PRIMARY,
-        border: Border {
-            color: colors::PRIMARY,
-            width: 0.0,
-            radius: radii::CONTROL.into(),
-        },
-        ..button::Style::default()
-    };
+pub fn primary_button(c: &Colors) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (accent, accent_hover, on_accent, pill, text_dim) =
+        (c.accent, c.accent_hover, c.on_accent, c.pill, c.text_dim);
+    move |_, status| {
+        let base = button::Style {
+            background: Some(accent.into()),
+            text_color: on_accent,
+            border: Border {
+                color: accent,
+                width: 0.0,
+                radius: radii::CONTROL.into(),
+            },
+            ..button::Style::default()
+        };
 
-    match status {
-        // Not `dimmed`: half-faded dark text on a half-faded blue is unreadable. A
-        // neutral grey button reads as "off" and stays legible.
-        button::Status::Disabled => button::Style {
-            background: Some(colors::PILL.into()),
-            text_color: colors::TEXT_DIM,
-            ..base
-        },
-        _ => base,
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed => base.with_background(accent_hover),
+            // Not `dimmed`: half-faded text on a half-faded accent is unreadable. A
+            // neutral grey button reads as "off" and stays legible.
+            button::Status::Disabled => button::Style {
+                background: Some(pill.into()),
+                text_color: text_dim,
+                ..base
+            },
+        }
     }
 }
 
@@ -339,15 +353,19 @@ fn dimmed(style: button::Style) -> button::Style {
     }
 }
 
-pub fn list_row(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn list_row(
+    c: &Colors,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (selected_color, text, hover) = (c.selected, c.text, c.hover);
     move |_, status| {
         let base = button::Style {
             background: if selected {
-                Some(colors::SELECTED.into())
+                Some(selected_color.into())
             } else {
                 None
             },
-            text_color: colors::TEXT,
+            text_color: text,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -359,44 +377,130 @@ pub fn list_row(selected: bool) -> impl Fn(&Theme, button::Status) -> button::St
         match status {
             _ if selected => base,
             button::Status::Active => base,
-            button::Status::Hovered | button::Status::Pressed => {
-                base.with_background(colors::HOVER)
-            }
+            button::Status::Hovered | button::Status::Pressed => base.with_background(hover),
             button::Status::Disabled => dimmed(base),
         }
     }
 }
 
-pub fn tag(border: Color, text: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(text),
+/// A row that looks hovered whether it is or not: a repo header while its menu is open
+/// (the menu takes the mouse, so the row itself never sees the hover).
+pub fn held_row(c: &Colors) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (text, hover) = (c.text, c.hover);
+    move |_, _| button::Style {
+        background: Some(hover.into()),
+        text_color: text,
         border: Border {
-            color: border,
-            width: 1.0,
-            radius: radii::TAG.into(),
+            radius: radii::CONTROL.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A repo's badge: its initials in its color, on the same color faint.
+pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(color),
+        background: Some(color.scale_alpha(palette::BADGE_ALPHA).into()),
+        border: Border {
+            radius: radii::BADGE.into(),
+            ..Border::default()
         },
         ..container::Style::default()
     }
 }
 
+/// A round dot of `color`: a color swatch's fill.
+pub fn dot(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color.into()),
+        border: Border {
+            radius: (layouts::SWATCH / 2.0).into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A count chip: `text` on `background`, with round ends.
+pub fn chip(text: Color, background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(text),
+        background: Some(background.into()),
+        border: Border {
+            radius: radii::CHIP.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A dropdown menu's card: the panel color with a line around it and a shadow under it.
+pub fn menu(c: &Colors) -> impl Fn(&Theme) -> container::Style + use<> {
+    let (background, border) = (c.panel, c.control_border);
+    move |_| container::Style {
+        background: Some(background.into()),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: radii::MENU.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A color swatch: a ring in the text color around it when it's the picked one, and a
+/// fainter ring on hover. The swatch itself is the button's content.
+pub fn swatch(
+    c: &Colors,
+    picked: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (ring, hover_ring) = (c.text, c.text_dim);
+    move |_, status| {
+        let color = match status {
+            _ if picked => ring,
+            button::Status::Hovered | button::Status::Pressed => hover_ring,
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            border: Border {
+                color,
+                width: 2.0,
+                radius: (layouts::SWATCH / 2.0).into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
 /// The small square +/−/discard buttons in the file list. Their hover has to stand out
-/// from the row under them, which is itself highlighted: one step lighter than HOVER
-/// (PILL) on a plain row, one step lighter than SELECTED on the selected row.
-pub fn icon_button(on_selected_row: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// from the row under them, which is itself highlighted: one step stronger than `hover`
+/// (`pill`) on a plain row, one step stronger than `selected` on the selected row.
+pub fn icon_button(
+    c: &Colors,
+    on_selected_row: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let text = c.text_muted;
+    let hover = if on_selected_row {
+        c.selected_hover
+    } else {
+        c.pill
+    };
     move |_, status| {
         let base = button::Style {
             background: None,
-            text_color: colors::TEXT_MUTED,
+            text_color: text,
             border: Border {
                 radius: radii::TAG.into(),
                 ..Border::default()
             },
             ..button::Style::default()
-        };
-        let hover = if on_selected_row {
-            colors::SELECTED_HOVER
-        } else {
-            colors::PILL
         };
 
         match status {
@@ -407,22 +511,148 @@ pub fn icon_button(on_selected_row: bool) -> impl Fn(&Theme, button::Status) -> 
     }
 }
 
-pub fn commit_input(_theme: &Theme, status: text_editor::Status) -> text_editor::Style {
-    let border_color = match status {
-        text_editor::Status::Focused { .. } => colors::FOCUS,
-        _ => colors::CONTROL_BORDER,
-    };
+/// A borderless button in `text`'s color that only shows a background on hover, or
+/// all along while its menu is `open`: the top bar's theme button, the menu's Reset.
+pub fn ghost_button(
+    c: &Colors,
+    text: Color,
+    open: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let hover = c.hover;
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: (open || hovered).then_some(hover.into()),
+            text_color: text,
+            border: Border {
+                radius: radii::CONTROL.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
 
-    text_editor::Style {
-        background: colors::BACKGROUND.into(),
+/// A theme preset in the theme menu: drawn in its own colors, with a ring in the
+/// current text color while it's the one in use.
+pub fn preset_button(
+    c: &Colors,
+    background: Color,
+    text: Color,
+    picked: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (line, ring, hover_ring) = (c.control_border, c.text, c.text_dim);
+    move |_, status| {
+        let (color, width) = match status {
+            _ if picked => (ring, 2.0),
+            button::Status::Hovered | button::Status::Pressed => (hover_ring, 1.0),
+            _ => (line, 1.0),
+        };
+        button::Style {
+            background: Some(background.into()),
+            text_color: text,
+            border: Border {
+                color,
+                width,
+                radius: radii::CONTROL.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// The theme menu's hex fields: like the commit box, small, and with a red outline
+/// while what's typed isn't a color yet.
+pub fn hex_input(
+    c: &Colors,
+    valid: bool,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style + use<> {
+    let c = *c;
+    move |_, status| {
+        let border = match status {
+            _ if !valid => c.danger,
+            text_input::Status::Focused { .. } => c.accent,
+            _ => c.control_border,
+        };
+        text_input::Style {
+            background: c.background.into(),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: radii::TAG.into(),
+            },
+            icon: c.text_muted,
+            placeholder: c.text_dim,
+            value: c.text,
+            selection: c.accent.scale_alpha(0.4),
+        }
+    }
+}
+
+/// A small square showing a color, outlined so it shows on a background like its own.
+pub fn color_box(c: &Colors, color: Color) -> impl Fn(&Theme) -> container::Style + use<> {
+    let border = c.control_border;
+    move |_| container::Style {
+        background: Some(color.into()),
         border: Border {
-            color: border_color,
+            color: border,
             width: 1.0,
-            radius: radii::CONTROL.into(),
+            radius: radii::TAG.into(),
         },
-        placeholder: colors::TEXT_DIM,
-        value: colors::TEXT,
-        selection: colors::PRIMARY.scale_alpha(0.4),
+        ..container::Style::default()
+    }
+}
+
+/// An `icon_button` whose menu is open: it keeps its hover background meanwhile.
+pub fn open_icon_button(c: &Colors) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+    let (text, background) = (c.text_muted, c.pill);
+    move |_, _| button::Style {
+        background: Some(background.into()),
+        text_color: text,
+        border: Border {
+            radius: radii::TAG.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn commit_input(
+    c: &Colors,
+) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style + use<> {
+    let c = *c;
+    move |_, status| {
+        let border_color = match status {
+            text_editor::Status::Focused { .. } => c.accent,
+            _ => c.control_border,
+        };
+
+        text_editor::Style {
+            background: c.background.into(),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: radii::CONTROL.into(),
+            },
+            placeholder: c.text_dim,
+            value: c.text,
+            selection: c.accent.scale_alpha(0.4),
+        }
+    }
+}
+
+/// A toast's message: a read-only `text_editor` (so it can be selected) that looks like
+/// plain text, with no box of its own. Takes the faded colors, so it fades with its card.
+pub fn toast_message(
+    c: &Colors,
+) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style + use<> {
+    let c = *c;
+    move |_, _| text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: c.text_dim,
+        value: c.text,
+        selection: c.accent.scale_alpha(0.4),
     }
 }
 
@@ -441,57 +671,56 @@ pub fn embedded_scrollbar() -> scrollable::Scrollbar {
     thin_scrollbar().spacing(0)
 }
 
-/// Every scrollbar in the app: no track, a PILL-grey thumb that lightens on hover/drag.
-pub fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
-    let rail = |active: bool| scrollable::Rail {
-        background: None,
-        border: Border::default(),
-        scroller: scrollable::Scroller {
-            background: if active {
-                colors::SCROLLBAR_HOVER.into()
-            } else {
-                colors::PILL.into()
+/// Every scrollbar in the app: no track, a `pill` thumb that lightens on hover/drag.
+pub fn scrollbar(c: &Colors) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style + use<> {
+    let (thumb, thumb_hover) = (c.pill, c.scrollbar_hover);
+    move |theme, status| {
+        let rail = |active: bool| scrollable::Rail {
+            background: None,
+            border: Border::default(),
+            scroller: scrollable::Scroller {
+                background: if active { thumb_hover } else { thumb }.into(),
+                border: Border {
+                    radius: 3.0.into(),
+                    ..Border::default()
+                },
             },
-            border: Border {
-                radius: 3.0.into(),
-                ..Border::default()
-            },
-        },
-    };
+        };
 
-    let (horizontal_active, vertical_active) = match status {
-        scrollable::Status::Active { .. } => (false, false),
-        scrollable::Status::Hovered {
-            is_horizontal_scrollbar_hovered,
-            is_vertical_scrollbar_hovered,
-            ..
-        } => (
-            is_horizontal_scrollbar_hovered,
-            is_vertical_scrollbar_hovered,
-        ),
-        scrollable::Status::Dragged {
-            is_horizontal_scrollbar_dragged,
-            is_vertical_scrollbar_dragged,
-            ..
-        } => (
-            is_horizontal_scrollbar_dragged,
-            is_vertical_scrollbar_dragged,
-        ),
-    };
+        let (horizontal_active, vertical_active) = match status {
+            scrollable::Status::Active { .. } => (false, false),
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+                ..
+            } => (
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+            ),
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+                ..
+            } => (
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+            ),
+        };
 
-    scrollable::Style {
-        vertical_rail: rail(vertical_active),
-        horizontal_rail: rail(horizontal_active),
-        gap: None,
-        ..scrollable::default(theme, status)
+        scrollable::Style {
+            vertical_rail: rail(vertical_active),
+            horizontal_rail: rail(horizontal_active),
+            gap: None,
+            ..scrollable::default(theme, status)
+        }
     }
 }
 
-/// A filled, square-ish label like the diff header's "Unstaged".
-pub fn filled_tag(_theme: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(colors::TEXT),
-        background: Some(colors::PILL.into()),
+/// A filled, square-ish label like the diff header's "Unstaged": `text` on `background`.
+pub fn filled_tag(text: Color, background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(text),
+        background: Some(background.into()),
         border: Border {
             radius: radii::TAG.into(),
             ..Border::default()
@@ -500,18 +729,27 @@ pub fn filled_tag(_theme: &Theme) -> container::Style {
     }
 }
 
-/// The error toast's card: a step lighter than the panels under it, with a red border
-/// and a shadow to lift it off them.
-pub fn toast(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(colors::HOVER.into()),
+/// A toast's card: a step lighter than the panels under it, with a `border` in its
+/// kind's color (red for an error, green for a confirmation) and a shadow to lift it
+/// off them. `c` and `border` are already faded to `opacity` (see `Colors::faded`);
+/// the shadow, which isn't a theme color, fades by it here.
+pub fn toast(
+    c: &Colors,
+    border: Color,
+    opacity: f32,
+) -> impl Fn(&Theme) -> container::Style + use<> {
+    let (background, text) = (c.hover, c.text);
+    move |_| container::Style {
+        // Set here so the message fades with the card, rather than taking the theme's.
+        text_color: Some(text),
+        background: Some(background.into()),
         border: Border {
-            color: colors::DANGER_BORDER,
+            color: border,
             width: 1.0,
             radius: radii::CONTROL.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.4 * opacity),
             offset: Vector::new(0.0, 4.0),
             blur_radius: 16.0,
         },
@@ -519,28 +757,23 @@ pub fn toast(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn pill(_theme: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(colors::TEXT),
-        background: Some(colors::PILL.into()),
-        border: Border {
-            radius: radii::PILL.into(),
-            ..Border::default()
-        },
-        ..container::Style::default()
-    }
+/// A plain background: the panels and the top bar.
+pub fn background(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::background(color)
 }
 
-pub fn app_theme() -> Theme {
+/// iced's own theme, for what the style functions above don't set (the default text
+/// color, mainly). Built when the colors change, not per frame.
+pub fn app_theme(c: &Colors) -> Theme {
     Theme::custom(
         "Git Reviewer",
         Palette {
-            background: colors::BACKGROUND,
-            text: colors::TEXT,
-            primary: colors::PRIMARY,
-            success: colors::ADDED,
-            warning: colors::MODIFIED,
-            danger: colors::DANGER,
+            background: c.background,
+            text: c.text,
+            primary: c.accent,
+            success: c.added,
+            warning: c.modified,
+            danger: c.danger,
         },
     )
 }

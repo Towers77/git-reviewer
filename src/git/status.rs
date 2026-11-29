@@ -37,6 +37,89 @@ impl ChangeKind {
     }
 }
 
+/// A file git couldn't merge (a `u` line of `git status`), by what each side did to it.
+/// "Us" is the branch checked out here (HEAD), "them" the one being merged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    BothModified,
+    BothAdded,
+    BothDeleted,
+    AddedByUs,
+    AddedByThem,
+    DeletedByUs,
+    DeletedByThem,
+}
+impl Conflict {
+    /// From the `u` line's XY: what each side did, `U` meaning "changed".
+    fn from_codes(xy: &str) -> Option<Conflict> {
+        match xy {
+            "UU" => Some(Conflict::BothModified),
+            "AA" => Some(Conflict::BothAdded),
+            "DD" => Some(Conflict::BothDeleted),
+            "AU" => Some(Conflict::AddedByUs),
+            "UA" => Some(Conflict::AddedByThem),
+            "DU" => Some(Conflict::DeletedByUs),
+            "UD" => Some(Conflict::DeletedByThem),
+            _ => None,
+        }
+    }
+
+    /// What each side did to the file, for the diff header, unless both edited it (the
+    /// usual conflict, which says nothing more).
+    pub fn describe(self) -> Option<&'static str> {
+        match self {
+            Conflict::BothModified => None,
+            Conflict::BothAdded => Some("Added on both sides"),
+            Conflict::BothDeleted => Some("Deleted on both sides"),
+            Conflict::AddedByUs => Some("Added by us"),
+            Conflict::AddedByThem => Some("Added by them"),
+            Conflict::DeletedByUs => Some("Deleted by us"),
+            Conflict::DeletedByThem => Some("Deleted by them"),
+        }
+    }
+}
+
+/// A merge in progress: git stopped before committing it, on conflicts (or with
+/// `--no-commit`), and will make the merge commit at the next commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merge {
+    /// The commit being merged in (`MERGE_HEAD`).
+    pub head: String,
+    /// What's being merged in, for "Merging …": the branch, tag or commit git's
+    /// message names, else the commit's short hash.
+    pub name: String,
+    /// git's message for the merge commit (`MERGE_MSG`), without its `#` comment lines
+    /// (the list of conflicts): a commit made with `-m` would keep them.
+    pub message: String,
+}
+
+impl Merge {
+    /// From `MERGE_HEAD`'s commit and `MERGE_MSG`'s text (empty if there's none).
+    pub(super) fn new(head: &str, merge_msg: &str) -> Merge {
+        let head = head.trim().to_string();
+        // "Merge branch 'feature' into main", "Merge remote-tracking branch
+        // 'origin/x'", "Merge tag 'v1.0'", "Merge commit 'abc123'"...
+        let name = merge_msg
+            .lines()
+            .next()
+            .and_then(|first| first.split('\'').nth(1))
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| head.chars().take(7).collect(), String::from);
+        let message = merge_msg
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        Merge {
+            head,
+            name,
+            message,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     pub name: String,
@@ -48,15 +131,30 @@ pub struct Status {
     pub branch: Option<String>,
     pub files: Vec<FileEntry>,
     pub upstream: Option<Upstream>,
+    /// The merge in progress. Only read for the selected worktree (see
+    /// `Worktree::status_with_merge`): `None` in the sidebar's statuses.
+    pub merge: Option<Merge>,
 }
 impl Status {
-    /// Number of entries across the staged and unstaged groups, like VS Code's badge:
-    /// a file with both staged and unstaged changes counts twice.
+    /// Number of entries across the merge, staged and unstaged groups, like VS Code's
+    /// badge: a file with both staged and unstaged changes counts twice.
     pub fn change_count(&self) -> usize {
         self.files
             .iter()
-            .map(|file| file.staged.is_some() as usize + file.unstaged.is_some() as usize)
+            .map(|file| {
+                file.conflict.is_some() as usize
+                    + file.staged.is_some() as usize
+                    + file.unstaged.is_some() as usize
+            })
             .sum()
+    }
+
+    /// How many files have merge conflicts left to resolve.
+    pub fn conflict_count(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|file| file.conflict.is_some())
+            .count()
     }
 
     /// The branch tracks an upstream that no longer exists on the remote
@@ -103,13 +201,19 @@ impl Status {
                         });
                     }
                 }
+                Some(("u", rest)) => {
+                    if let Some(file_entry) = Status::parse_conflict_entry(rest) {
+                        files.push(file_entry);
+                    }
+                }
                 Some(("?", path)) => files.push(FileEntry {
                     path: path.to_string(),
                     old_path: None,
                     staged: None,
                     unstaged: Some(ChangeKind::Untracked),
+                    conflict: None,
                 }),
-                _ => {} // conflicts, the empty last piece, anything unknown
+                _ => {} // the empty last piece, anything unknown
             }
         }
 
@@ -117,6 +221,7 @@ impl Status {
             branch,
             files,
             upstream,
+            merge: None,
         }
     }
 
@@ -141,16 +246,37 @@ impl Status {
             old_path,
             staged,
             unstaged,
+            conflict: None,
+        })
+    }
+
+    /// `<XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`: the path is the tenth
+    /// field, and may itself hold spaces.
+    fn parse_conflict_entry(value: &str) -> Option<FileEntry> {
+        let mut parts = value.splitn(10, ' ');
+        let conflict = Conflict::from_codes(parts.next()?)?;
+        let path = parts.nth(8)?.to_string();
+
+        Some(FileEntry {
+            path,
+            old_path: None,
+            staged: None,
+            unstaged: None,
+            conflict: Some(conflict),
         })
     }
 }
 
+/// A file with changes. A conflicted file is in neither side of the index (git keeps
+/// each side's version apart until it's resolved), so it has `conflict` and nothing
+/// staged or unstaged; any other file has no `conflict`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub path: String,
     pub old_path: Option<String>,
     pub staged: Option<ChangeKind>,
     pub unstaged: Option<ChangeKind>,
+    pub conflict: Option<Conflict>,
 }
 
 #[cfg(test)]
@@ -251,6 +377,75 @@ mod tests {
             assert_eq!(file.old_path, None);
         }
         assert_eq!(status.change_count(), 3);
+    }
+
+    /// Lines as git 2.54 prints them mid-merge: a file that merged cleanly is staged, the
+    /// conflicted ones are `u` lines.
+    #[test]
+    fn test_parse_conflicts() {
+        let output = "# branch.oid 1b6e9fb...\0\
+                            # branch.head main\0\
+                            1 M. N... 100644 100644 100644 587be6b... b77b4eb... clean.txt\0\
+                            u AA N... 000000 100644 100644 100644 0000000... a3da8e3... df5ead0... aa.txt\0\
+                            u UU N... 100644 100644 100644 100644 de98044... 85cb8e3... 8948000... src/both edited.txt\0\
+                            u DU N... 100644 000000 100644 100644 2fa992c... 0000000... fce5ca5... du.txt\0\
+                            u UD N... 100644 100644 000000 100644 2fa992c... 9f88999... 0000000... ud.txt\0\
+                            u DD N... 100644 000000 000000 000000 2fa992c... 0000000... 0000000... dd.txt\0\
+                            u AU N... 000000 100644 000000 100644 0000000... 2fa992c... 0000000... au.txt\0\
+                            u UA N... 000000 000000 100644 100644 0000000... 0000000... 2fa992c... ua.txt\0";
+
+        let status = Status::parse(output);
+
+        let conflicts: Vec<(&str, Conflict)> = status
+            .files
+            .iter()
+            .filter_map(|file| Some((file.path.as_str(), file.conflict?)))
+            .collect();
+        assert_eq!(
+            conflicts,
+            [
+                ("aa.txt", Conflict::BothAdded),
+                ("src/both edited.txt", Conflict::BothModified),
+                ("du.txt", Conflict::DeletedByUs),
+                ("ud.txt", Conflict::DeletedByThem),
+                ("dd.txt", Conflict::BothDeleted),
+                ("au.txt", Conflict::AddedByUs),
+                ("ua.txt", Conflict::AddedByThem),
+            ]
+        );
+        // Conflicted files are on neither side of the index.
+        for file in &status.files[1..] {
+            assert_eq!((file.staged, file.unstaged), (None, None));
+        }
+        assert_eq!(status.files[0].staged, Some(ChangeKind::Modified));
+        assert_eq!(status.files[0].conflict, None);
+        assert_eq!(status.conflict_count(), 7);
+        assert_eq!(status.change_count(), 8);
+    }
+
+    #[test]
+    fn test_merge_from_its_message() {
+        let merge_msg = "Merge branch 'demo/conflicts-theirs' into demo/conflicts\n\
+                         \n\
+                         # Conflicts:\n\
+                         #\tpoem.txt\n\
+                         #\tsrc/merge.rs\n";
+        let merge = Merge::new("625d1a627b0454ed7f0be871907a74a5cb28c648\n", merge_msg);
+
+        assert_eq!(merge.head, "625d1a627b0454ed7f0be871907a74a5cb28c648");
+        assert_eq!(merge.name, "demo/conflicts-theirs");
+        assert_eq!(
+            merge.message,
+            "Merge branch 'demo/conflicts-theirs' into demo/conflicts"
+        );
+
+        let remote = Merge::new("abc", "Merge remote-tracking branch 'origin/main'\n");
+        assert_eq!(remote.name, "origin/main");
+
+        // No message to read a name from: the commit's short hash.
+        let bare = Merge::new("625d1a627b0454ed\n", "");
+        assert_eq!(bare.name, "625d1a6");
+        assert_eq!(bare.message, "");
     }
 
     #[test]

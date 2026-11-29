@@ -641,6 +641,21 @@ pub fn commit_input(
     }
 }
 
+/// A toast's message: a read-only `text_editor` (so it can be selected) that looks like
+/// plain text, with no box of its own. Takes the faded colors, so it fades with its card.
+pub fn toast_message(
+    c: &Colors,
+) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style + use<> {
+    let c = *c;
+    move |_, _| text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: c.text_dim,
+        value: c.text,
+        selection: c.accent.scale_alpha(0.4),
+    }
+}
+
 /// The mockup's 10px scrollbar with a 2px inset: a 6px thumb, 2px from the edge.
 pub fn thin_scrollbar() -> scrollable::Scrollbar {
     scrollable::Scrollbar::new()

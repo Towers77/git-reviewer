@@ -1,5 +1,7 @@
 //! The right panel: the selected file's diff.
 
+mod selection;
+
 use std::borrow::Cow;
 use std::f32::consts::TAU;
 use std::ops::Range;
@@ -18,12 +20,14 @@ use iced::widget::{
 };
 use iced::{
     Alignment::Center,
-    Color, Element, Fill, Padding, Pixels, Radians, Rotation, Size, Subscription, Task,
+    Color, Element, Fill, Padding, Pixels, Point, Radians, Rotation, Size, Subscription, Task,
     alignment::{Horizontal::Right, Vertical},
+    clipboard,
 };
 use iced_palace::widget::ellipsized_text;
 
 use super::changes::sized_icon_button;
+use super::select_area::{Drag, Press, select_area};
 use super::sticky::sticky;
 use super::{App, Message, empty_state, on_thread};
 use crate::git::{Conflict, ConflictPart, Diff, DiffLine, DiffSource};
@@ -31,6 +35,7 @@ use crate::highlight::{self, Flavor, LineColors};
 use crate::theme::icons::{self, icon};
 use crate::theme::palette::RowTint;
 use crate::theme::{self, Colors, fonts, icon_sizes, layouts, text_sizes};
+use selection::Selection;
 
 // Diff geometry, from the mockup: two 44px line-number columns padded 8 and 10 on the
 // right, a 16px sign column, 24px after the code.
@@ -59,6 +64,16 @@ const SCROLLABLE: Id = Id::new("diff");
 const FLASH_ALPHA: f32 = 0.3;
 const FLASH_HOLD: Duration = Duration::from_millis(150);
 const FLASH_FADE: Duration = Duration::from_millis(450);
+
+/// The selection's color: the accent, this opaque, like a text box's selection.
+const SELECTION_ALPHA: f32 = 0.4;
+
+/// While a selection is dragged past the diff's top or bottom edge, it scrolls this
+/// fast (in pixels a second) for every pixel the mouse is past it, up to
+/// `AUTOSCROLL_MAX`, plus `AUTOSCROLL_BASE` so it never crawls.
+const AUTOSCROLL_PER_PIXEL: f32 = 15.0;
+const AUTOSCROLL_BASE: f32 = 60.0;
+const AUTOSCROLL_MAX: f32 = 2400.0;
 
 /// Which way the header's arrows jump between changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +116,12 @@ pub(super) struct DiffView {
     flash: Option<(usize, Instant)>,
     /// How wide the rows must be to fit the longest line, gutter and padding included.
     width: f32,
+    /// How wide each line's code is drawn: where a selection running past a line's
+    /// end stops.
+    line_widths: Vec<f32>,
+    /// The code selected with the mouse (see `selection`). A new diff starts without
+    /// one, so opening another file drops it.
+    selection: Selection,
     /// A binary file: a message is shown instead of lines (it has none).
     binary: bool,
 }
@@ -285,6 +306,12 @@ impl DiffView {
             Highlighting::Done
         };
 
+        let line_widths: Vec<f32> = diff
+            .lines
+            .iter()
+            .map(|line| code_width(line.text()))
+            .collect();
+
         DiffView {
             path: path.to_string(),
             source,
@@ -294,7 +321,9 @@ impl DiffView {
             changes: changes(&runs),
             flash: None,
             runs,
-            width: content_width(&diff),
+            width: content_width(&line_widths),
+            line_widths,
+            selection: Selection::default(),
             binary: diff.binary,
             diff: Arc::new(diff),
             highlighting,
@@ -472,10 +501,59 @@ impl DiffView {
             if next.is_loading() {
                 self.next = Some(next);
             } else {
+                // The same text in new colors (the theme changed): the selection is
+                // still right, so it stays. A file that changed starts without one.
+                if *next.diff == *self.diff {
+                    next.selection.take_from(&mut self.selection);
+                }
                 *self = *next;
             }
         }
     }
+
+    /// The mouse went down on the code (see `select_area`), at `point` from the
+    /// content's top-left corner, gutter included.
+    pub(super) fn press(&mut self, press: Press) {
+        if !self.lines_are_shown() {
+            return;
+        }
+        let point = code_point(press.point);
+        self.selection
+            .press(&self.diff.lines, point, press.clicks, press.extend);
+    }
+
+    /// The mouse moved to `point` (as in `press`) with the button down.
+    pub(super) fn drag(&mut self, point: Point) {
+        if !self.lines_are_shown() {
+            return;
+        }
+        self.selection.drag(&self.diff.lines, code_point(point));
+    }
+
+    pub(super) fn release(&mut self) {
+        self.selection.release();
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    pub(super) fn select_all(&mut self) {
+        if self.lines_are_shown() {
+            self.selection.select_all(&self.diff.lines);
+        }
+    }
+
+    /// The selected code, for the clipboard, or `None` if nothing is selected.
+    pub(super) fn selected_text(&self) -> Option<String> {
+        self.selection.text(&self.diff.lines)
+    }
+}
+
+/// A point from the diff's content's top-left corner, from the code's instead: the
+/// code starts right of the gutter.
+fn code_point(point: Point) -> Point {
+    Point::new(point.x - GUTTER_WIDTH, point.y)
 }
 
 /// `diff`'s lines in `Chunk`s. `colors` has their syntax colors (see
@@ -634,6 +712,124 @@ impl App {
             },
         )
     }
+
+    /// The mouse went down on the diff's code: a selection starts (see `selection`).
+    pub(super) fn diff_pressed(&mut self, press: Press) {
+        if let Some(Ok(diff)) = &mut self.diff {
+            diff.press(press);
+        }
+        self.diff_overshoot = 0.0;
+    }
+
+    /// The mouse moved with the button down: the selection follows it, and past the
+    /// diff's top or bottom edge, the diff scrolls on each frame (see
+    /// `autoscroll_diff`).
+    pub(super) fn diff_dragged(&mut self, drag: Drag) {
+        if let Some(Ok(diff)) = &mut self.diff {
+            diff.drag(drag.point);
+        }
+        if self.diff_overshoot == 0.0 {
+            self.autoscrolled_at = self.now;
+        }
+        self.diff_overshoot = drag.overshoot;
+    }
+
+    pub(super) fn diff_released(&mut self) {
+        if let Some(Ok(diff)) = &mut self.diff {
+            diff.release();
+        }
+        self.diff_overshoot = 0.0;
+    }
+
+    pub(super) fn clear_diff_selection(&mut self) {
+        if let Some(Ok(diff)) = &mut self.diff {
+            diff.clear_selection();
+        }
+    }
+
+    pub(super) fn select_all_of_diff(&mut self) {
+        if let Some(Ok(diff)) = &mut self.diff {
+            diff.select_all();
+        }
+    }
+
+    /// Ctrl+C (⌘+C): copies the diff's selected code, if any.
+    pub(super) fn copy_diff_selection(&self) -> Task<Message> {
+        match self.shown_diff().and_then(DiffView::selected_text) {
+            Some(text) => clipboard::write(text),
+            None => Task::none(),
+        }
+    }
+
+    /// Whether a selection is dragged past the diff's top or bottom edge, and the diff
+    /// can still scroll that way: `App::subscription` then asks for a frame each frame.
+    /// Only the shown diff's own drag counts: if the diff was swapped out mid-drag (an
+    /// error took its place, say), the release may never come, and `diff_overshoot`
+    /// would be stale.
+    pub(super) fn diff_autoscrolls(&self) -> bool {
+        let Some(diff) = self
+            .shown_diff()
+            .filter(|diff| diff.selection.is_dragging())
+        else {
+            return false;
+        };
+        let max = diff.max_scroll_y(self.diff_viewport_height);
+        (self.diff_overshoot < 0.0 && self.diff_scroll_y > 0.0)
+            || (self.diff_overshoot > 0.0 && self.diff_scroll_y < max)
+    }
+
+    /// On each frame of a drag past the diff's edge, scrolls it on by the time since
+    /// the last frame. The selection follows once the scroll is drawn: `select_area`
+    /// sends the mouse's new place under the moved content.
+    pub(super) fn autoscroll_diff(&mut self) -> Task<Message> {
+        if !self.diff_autoscrolls() {
+            return Task::none();
+        }
+        let Some(diff) = self.shown_diff() else {
+            return Task::none();
+        };
+        let max = diff.max_scroll_y(self.diff_viewport_height);
+        // At most a few frames' worth at once, so a stall doesn't jump far.
+        let elapsed = self
+            .now
+            .saturating_duration_since(self.autoscrolled_at)
+            .min(Duration::from_millis(50));
+        self.autoscrolled_at = self.now;
+        let speed = (AUTOSCROLL_BASE + self.diff_overshoot.abs() * AUTOSCROLL_PER_PIXEL)
+            .min(AUTOSCROLL_MAX);
+        let step = speed * elapsed.as_secs_f32() * self.diff_overshoot.signum();
+        let y = (self.diff_scroll_y + step).clamp(0.0, max);
+        // Set here, as in `jump_to_change`, so the chunks around it are built.
+        self.diff_scroll_y = y;
+        operation::scroll_to(
+            SCROLLABLE,
+            AbsoluteOffset {
+                x: None,
+                y: Some(y),
+            },
+        )
+    }
+}
+
+/// The selection's keys, VS Code's: Ctrl+C (⌘+C) copies it, Ctrl+A (⌘+A) selects the
+/// whole diff, Escape clears it. Only keys no widget used come through (see
+/// `keyboard::listen`), so a focused text box (the commit box, a toast's message)
+/// copies or selects its own text instead.
+pub(super) fn selection_shortcuts() -> Subscription<Message> {
+    keyboard::listen().filter_map(|event| match event {
+        keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        } => match key.to_latin(physical_key) {
+            Some('c') if modifiers.command() => Some(Message::CopyDiffSelection),
+            Some('a') if modifiers.command() => Some(Message::SelectAllOfDiff),
+            _ if key == Key::Named(Named::Escape) => Some(Message::ClearDiffSelection),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// The change arrows' keyboard shortcuts, VS Code's: Alt+F5 jumps to the next change,
@@ -677,14 +873,11 @@ struct ChangeNav {
 }
 
 /// How wide the diff's rows must be to fit its longest line, gutter and padding
-/// included. Worked out once per diff (in `DiffView::new`), since lines that aren't
-/// plain ASCII are measured, which means shaping their text.
-fn content_width(diff: &Diff) -> f32 {
-    let code = diff
-        .lines
-        .iter()
-        .map(|line| code_width(line.text()))
-        .fold(0.0, f32::max);
+/// included, from each line's `code_width`. Worked out once per diff (in
+/// `DiffView::new`), since lines that aren't plain ASCII are measured, which means
+/// shaping their text.
+fn content_width(line_widths: &[f32]) -> f32 {
+    let code = line_widths.iter().copied().fold(0.0, f32::max);
     GUTTER_WIDTH + code + CODE_PADDING_RIGHT
 }
 
@@ -695,15 +888,22 @@ fn content_width(diff: &Diff) -> f32 {
 fn code_width(line: &str) -> f32 {
     let expanded = expand_tabs(line);
     if expanded.is_ascii() {
-        expanded.len() as f32 * layouts::DIFF_CHAR_WIDTH
+        // A `\r` isn't drawn (see `display_text`), so it takes no room.
+        let columns = expanded.len() - expanded.matches('\r').count();
+        columns as f32 * layouts::DIFF_CHAR_WIDTH
     } else {
         measure(&display_text(line))
     }
 }
 
-/// Measures drawn diff text with iced's own text engine, set up exactly like `mono`,
-/// so fallback fonts and ligatures count the same as on screen.
+/// Measures drawn diff text (see `shape`).
 fn measure(shown: &str) -> f32 {
+    shape(shown).min_width()
+}
+
+/// Lays out drawn diff text with iced's own text engine, set up exactly like `mono`,
+/// so fallback fonts and ligatures count the same as on screen.
+fn shape(shown: &str) -> Paragraph {
     Paragraph::with_text(core_text::Text {
         content: shown,
         bounds: Size::INFINITE,
@@ -715,7 +915,6 @@ fn measure(shown: &str) -> f32 {
         shaping: Shaping::Advanced,
         wrapping: Wrapping::None,
     })
-    .min_width()
 }
 
 /// How long the diff's body stays empty before its loading spinner shows, so a file
@@ -866,26 +1065,41 @@ fn diff_body<'a>(
         );
         let tints = diff.runs.iter().map(|run| code_tint(c, run, tint_width));
         let code = stack(
-            [column(tints).into(), flash_layer(c, flash, tint_width)]
-                .into_iter()
-                .chain(window.layers(&diff.chunks, |chunk| code_text(&chunk.code, code_width))),
+            [
+                column(tints).into(),
+                flash_layer(c, flash, tint_width),
+                selection_layer(c, diff, window.lines(diff.diff.lines.len())),
+            ]
+            .into_iter()
+            .chain(window.layers(&diff.chunks, |chunk| code_text(&chunk.code, code_width))),
         );
 
         // The gutter goes over a gap left for it, as a `Sticky` stack layer, so it stays
-        // put when the code is scrolled sideways.
-        let content = stack![row![space().width(GUTTER_WIDTH), code], sticky(gutter)];
+        // put when the code is scrolled sideways. Pressing on the code selects it; the
+        // gutter, wherever it's drawn, doesn't start a selection. The room under the
+        // last line is part of the area: a press there goes to the end, as in VS Code.
+        let content = select_area(
+            container(stack![
+                row![space().width(GUTTER_WIDTH), code],
+                sticky(gutter)
+            ])
+            .padding(Padding::ZERO.bottom(CODE_PADDING_BOTTOM)),
+            GUTTER_WIDTH,
+            Message::DiffPressed,
+            Message::DiffDragged,
+            Message::DiffReleased,
+        );
 
-        let body =
-            scrollable(container(content).padding(Padding::ZERO.bottom(CODE_PADDING_BOTTOM)))
-                .id(SCROLLABLE)
-                .direction(Direction::Both {
-                    vertical: theme::thin_scrollbar(),
-                    horizontal: theme::thin_scrollbar(),
-                })
-                .on_scroll(|viewport| Message::DiffScrolled(viewport.absolute_offset().y))
-                .style(theme::scrollbar(c))
-                .width(Fill)
-                .height(Fill);
+        let body = scrollable(content)
+            .id(SCROLLABLE)
+            .direction(Direction::Both {
+                vertical: theme::thin_scrollbar(),
+                horizontal: theme::thin_scrollbar(),
+            })
+            .on_scroll(|viewport| Message::DiffScrolled(viewport.absolute_offset().y))
+            .style(theme::scrollbar(c))
+            .width(Fill)
+            .height(Fill);
 
         // Reports the viewport's height, which with the diff's own tells how far down
         // it scrolls (see `DiffView::max_scroll_y`): when it's first drawn, and on every
@@ -952,6 +1166,48 @@ impl ChunkWindow {
         }
         layers
     }
+
+    /// The lines of the window's chunks, of a diff `count` lines long.
+    fn lines(&self, count: usize) -> Range<usize> {
+        let start = self.chunks.start * CHUNK_LINES;
+        start.min(count)..(self.chunks.end * CHUNK_LINES).min(count)
+    }
+}
+
+/// The selection's blocks (see `DiffView::selection`) on the lines in `shown`, the
+/// ones whose text is on screen: one per line, from where the selection starts on it to
+/// where it ends, or to the line's end and one character more for its line break. Like
+/// `flash_layer`, it's a stack layer even when empty.
+fn selection_layer<'a>(c: &Colors, diff: &DiffView, shown: Range<usize>) -> Element<'a, Message> {
+    let Some((start, end)) = diff.selection.ends() else {
+        return space().into();
+    };
+    let lines = start.line.max(shown.start)..(end.line + 1).min(shown.end);
+    if lines.is_empty() {
+        return space().into();
+    }
+    let color = c.accent.scale_alpha(SELECTION_ALPHA);
+    let block = |line: usize| -> Element<'a, Message> {
+        let from = if line == start.line { start.x } else { 0.0 };
+        let to = if line == end.line {
+            end.x
+        } else {
+            diff.line_widths[line] + layouts::DIFF_CHAR_WIDTH
+        };
+        row![
+            space().width(from),
+            container(space())
+                .width((to - from).max(0.0))
+                .height(layouts::DIFF_LINE_HEIGHT)
+                .style(theme::background(color)),
+        ]
+        .height(layouts::DIFF_LINE_HEIGHT)
+        .into()
+    };
+
+    container(column(lines.clone().map(block)))
+        .padding(Padding::ZERO.top(lines_height(lines.start)))
+        .into()
 }
 
 /// A flashing change's block (see `DiffView::flash_at`), `width` wide and moved down to
@@ -1588,7 +1844,7 @@ mod tests {
     }
 
     /// Loads Fira Code into iced's font system, as the app does at startup.
-    fn load_fira_code() {
+    pub(super) fn load_fira_code() {
         iced::advanced::graphics::text::font_system()
             .write()
             .expect("font system")

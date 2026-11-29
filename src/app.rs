@@ -12,6 +12,8 @@ mod select_area;
 mod sidebar;
 mod slide;
 mod sticky;
+mod terminal;
+mod terminal_scrollbar;
 mod theme_menu;
 mod toast;
 mod watch;
@@ -41,7 +43,7 @@ use crate::theme::palette::Accent;
 use crate::theme::{self, Colors, fonts, icon_sizes, layouts, motion, text_sizes};
 use diff::{ChangeStep, DiffView};
 use panels::Divider;
-pub use panels::{PanelWidths, min_window_width};
+pub use panels::{PanelWidths, TerminalHeight, min_window_width};
 use theme_menu::{ThemeDrafts, ThemeEdit};
 use toast::{Confirmation, Kind as ToastKind, Toasts, Topic};
 
@@ -164,11 +166,28 @@ pub enum Message {
     WindowFocused(bool),
     /// The mouse went down on a divider between panels.
     DividerGrabbed(Divider),
-    /// The cursor's x while a divider is dragged.
-    DividerDragged(f32),
+    /// Where the cursor is while a divider is dragged.
+    DividerDragged(iced::Point),
     DividerReleased,
-    /// The window's new width.
-    WindowResized(f32),
+    /// The window's new size.
+    WindowResized(iced::Size),
+    /// The changes header's terminal button, the terminal bar's chevron, or Ctrl+`: show
+    /// the selected worktree's terminal panel (starting its shell the first time), or
+    /// hide it down to its bar; the shell runs on.
+    ToggleTerminal,
+    /// The terminal panel's ×: end the selected worktree's shell.
+    EndTerminal,
+    /// From the terminal widget: a key typed, a resize, the shell's output.
+    Terminal(iced_term::Event),
+    /// A terminal's scrollbar was dragged or clicked: scroll the terminal with that id
+    /// that many lines back from the bottom.
+    TerminalScrolled(u64, usize),
+    /// A press on a terminal's panel outside the terminal widget (its padding, its
+    /// scrollbar): give the terminal with that id back the keyboard focus it dropped.
+    FocusTerminal(u64),
+    /// An ended shell's output stream has stopped: its terminal, by id, can be dropped
+    /// now, which ends the shell if it's still running (see `App::end_terminal`).
+    TerminalEnded(u64),
 }
 
 /// A dropdown menu (see `popup`).
@@ -369,18 +388,33 @@ pub struct App {
     /// What the theme menu's hex fields show: what's typed, which may not be a color
     /// yet. Set from the theme whenever the menu opens or a pick changes it.
     theme_drafts: ThemeDrafts,
-    /// What's remembered between runs in `state.toml`: the panel widths the user dragged
-    /// to (what's shown may be narrower: see `PanelWidths::fitted`).
+    /// What's remembered between runs in `state.toml`: the panel sizes the user dragged
+    /// to (what's shown may be smaller: see `PanelWidths::fitted` and
+    /// `TerminalHeight::fitted`).
     state: State,
     /// The divider being dragged, if any, and the panel widths when the drag started
     /// (every move is worked out from them: see `PanelWidths::dragged`).
     dragging: Option<(Divider, PanelWidths)>,
     /// Infinite until the window first reports its size, which it does when it opens.
     window_width: f32,
+    window_height: f32,
     /// Every color the UI draws with, worked out from `state.theme`, and iced's theme
     /// made from them. Both are rebuilt only when the theme changes.
     colors: Colors,
     iced_theme: Theme,
+    /// The running shells, by worktree folder (see `terminal`).
+    shells: HashMap<PathBuf, terminal::Shell>,
+    /// The terminal panel's size, as last drawn (see `App::fit_shown_shell`); `None`
+    /// until a shell is first shown.
+    terminal_size: Option<iced::Size>,
+    /// Ended shells whose output streams may still run, each dropped by its
+    /// `Message::TerminalEnded` (see `App::end_terminal`).
+    ended_terminals: Vec<iced_term::Terminal>,
+    /// Worktree removals waiting for the worktree's shell to be dropped (see `remove`),
+    /// by the shell's terminal id, with their `force`.
+    removals_after_shells: HashMap<u64, (RemovalPlan, bool)>,
+    /// The id the last shell started was given (see `toggle_terminal`).
+    last_terminal_id: u64,
 }
 impl App {
     /// The root comes from the command line when one is given (and is then remembered
@@ -465,8 +499,14 @@ impl App {
             state,
             dragging: None,
             window_width: f32::INFINITY,
+            window_height: f32::INFINITY,
             iced_theme: theme::app_theme(&colors),
             colors,
+            shells: HashMap::new(),
+            terminal_size: None,
+            ended_terminals: Vec::new(),
+            removals_after_shells: HashMap::new(),
+            last_terminal_id: 0,
         };
         for error in errors {
             app.show_error(error);
@@ -546,7 +586,23 @@ impl App {
     /// a big worktree's files takes a while. `force` lets git throw away the worktree's
     /// uncommitted changes; the branch is still deleted with `-d`, which refuses to lose
     /// commits. `Message::Removed` follows.
-    fn remove(&self, plan: RemovalPlan, force: bool) -> Task<Message> {
+    ///
+    /// The worktree's shell, if it has one, is ended first, and the removal waits until
+    /// it's dropped (`Message::TerminalEnded`, see `App::end_terminal`).
+    fn remove(&mut self, plan: RemovalPlan, force: bool) -> Task<Message> {
+        match self.shells.remove(&plan.worktree) {
+            Some(shell) => {
+                self.removals_after_shells
+                    .insert(shell.terminal.id, (plan, force));
+                self.end_terminal(shell.terminal)
+            }
+            None => self.start_removal(plan, force, false),
+        }
+    }
+
+    /// The removal itself (see `remove`). `shell_ended` says the worktree's shell was
+    /// just ended.
+    fn start_removal(&self, plan: RemovalPlan, force: bool, shell_ended: bool) -> Task<Message> {
         let repo = match &self.workspace {
             Ok(workspace) => workspace.find_repo(&plan.worktree).cloned(),
             Err(_) => None,
@@ -555,8 +611,14 @@ impl App {
             return Task::none();
         };
 
+        // On Windows, a program's current folder can't be deleted, and a shell takes a
+        // moment to exit once its terminal is dropped (see `terminal::SHELL_EXIT_WAIT`).
+        let wait_for_shell = cfg!(windows) && shell_ended;
         let worktree = plan.worktree.clone();
         in_order(move || {
+            if wait_for_shell {
+                thread::sleep(terminal::SHELL_EXIT_WAIT);
+            }
             repo.remove_worktree(&plan.worktree, force).and_then(|()| {
                 match (plan.removal, &plan.branch) {
                     (Removal::Branch, Some(branch)) => repo.delete_branch(branch),
@@ -580,7 +642,9 @@ impl App {
         }
 
         self.scan_now();
-        self.select_worktree(None)
+        // The old root's worktrees, shells and all, are gone from the app.
+        let ended = self.end_unlisted_shells();
+        Task::batch([ended, self.select_worktree(None)])
     }
 
     /// Selects a worktree, or none, and forgets what was shown of the previous one. Its
@@ -594,6 +658,8 @@ impl App {
         self.status = None;
         self.base_counts = None;
         self.base_error = None;
+        // Its shell, if its panel is shown, takes the place of the previous one's.
+        self.fit_shown_shell();
         self.load_status()
     }
 
@@ -696,6 +762,8 @@ impl App {
                                 self.menu = None;
                             }
                         }
+                        // Worktrees removed outside the app take their shells along.
+                        tasks.push(self.end_deleted_shells());
                         // The selected worktree may be gone (removed outside the app).
                         let task = if self.selected_worktree().is_none() {
                             self.select_worktree(None)
@@ -1084,6 +1152,8 @@ impl App {
                 if let Ok(workspace) = &mut self.workspace {
                     workspace.archive(&repo);
                 }
+                // Its worktrees' shells too: they're not listed any more.
+                let task = Task::batch([task, self.end_archived_shells(&repo)]);
                 self.invalidate_scans();
                 // Its row is gone, so its `on_exit` never comes: without this, the repo
                 // would come back from the Archived list showing its ⋯ button.
@@ -1140,17 +1210,43 @@ impl App {
             Message::DividerGrabbed(divider) => {
                 self.dragging = Some((divider, self.state.panels));
             }
-            Message::DividerDragged(x) => {
-                if let Some((divider, start)) = self.dragging {
-                    self.state.panels = start.dragged(divider, x, self.window_width);
+            Message::DividerDragged(cursor) => match self.dragging {
+                Some((Divider::Terminal, _)) => {
+                    self.state.terminal = TerminalHeight::dragged(cursor.y, self.window_height);
+                }
+                Some((divider, start)) => {
+                    self.state.panels = start.dragged(divider, cursor.x, self.window_width);
+                }
+                None => {}
+            },
+            Message::DividerReleased => {
+                // Saved once, when the drag ends, rather than on every move.
+                let what = match self.dragging.take() {
+                    Some((Divider::Terminal, _)) => "the terminal's height",
+                    _ => "the panel widths",
+                };
+                self.save_state(what);
+            }
+            Message::WindowResized(size) => {
+                self.window_width = size.width;
+                self.window_height = size.height;
+            }
+            Message::ToggleTerminal => return self.toggle_terminal(),
+            Message::EndTerminal => {
+                if let Some(worktree) = self.selected_worktree_path.clone() {
+                    return self.end_shell(&worktree);
                 }
             }
-            Message::DividerReleased => {
-                self.dragging = None;
-                // Saved once, when the drag ends, rather than on every move.
-                self.save_state("the panel widths");
+            Message::Terminal(event) => return self.terminal_event(event),
+            Message::TerminalScrolled(terminal, offset) => self.scroll_terminal(terminal, offset),
+            Message::FocusTerminal(terminal) => return self.focus_terminal(terminal),
+            Message::TerminalEnded(id) => {
+                self.ended_terminals.retain(|terminal| terminal.id != id);
+                // Its shell is on its way out: a removal waiting on it can go.
+                if let Some((plan, force)) = self.removals_after_shells.remove(&id) {
+                    return self.start_removal(plan, force, true);
+                }
             }
-            Message::WindowResized(width) => self.window_width = width,
         }
         Task::none()
     }
@@ -1214,21 +1310,22 @@ impl App {
     }
 
     /// Watches every worktree's folder so the app refreshes itself after edits or
-    /// terminal git commands; also follows the window's width, the cursor while a
-    /// divider is dragged, and the diff's change shortcuts.
+    /// terminal git commands; also follows the window's size, the cursor while a
+    /// divider is dragged, the diff's change shortcuts, and the shells' output.
     pub fn subscription(&self) -> Subscription<Message> {
         // Always on, even without a workspace: the window reports its first size once,
         // when it opens.
-        let window_width = panels::window_width();
+        let window_size = panels::window_size();
         let drag = match self.dragging {
             Some(_) => panels::drag_events(),
             None => Subscription::none(),
         };
 
         let focus = toast::window_focus();
+        let terminal_output = self.terminal_subscriptions();
 
         let Ok(workspace) = &self.workspace else {
-            return Subscription::batch([window_width, drag, focus]);
+            return Subscription::batch([window_size, drag, focus, terminal_output]);
         };
 
         let mut paths: Vec<PathBuf> = workspace
@@ -1244,11 +1341,12 @@ impl App {
         // A message per frame only while a Sync/Publish runs or the diff is loading, to
         // animate their spinners, while a section folds, while a toast comes, goes or
         // counts down (which also closes it in time, see `Toasts::expire`), while a
-        // change jumped to flashes, or while a selection is dragged past the diff's edge;
-        // idle, the app draws nothing.
+        // change jumped to flashes, while a selection is dragged past the diff's edge, or
+        // while the terminal opens or closes; idle, the app draws nothing.
         let moving = self.remote_op.is_some()
             || self.diff_loading_for().is_some()
             || self.is_folding()
+            || self.is_terminal_folding()
             || self.toasts.is_moving(self.now)
             || matches!(&self.diff, Some(Ok(diff)) if diff.is_flashing(self.now))
             || self.diff_autoscrolls();
@@ -1261,11 +1359,13 @@ impl App {
         Subscription::batch([
             watch::subscription(paths),
             spinner,
-            window_width,
+            window_size,
             drag,
             focus,
             diff::change_shortcuts(),
             diff::selection_shortcuts(),
+            terminal::shortcut(),
+            terminal_output,
         ])
     }
 
@@ -1318,7 +1418,18 @@ impl App {
                             .height(Fill)
                             .style(theme::background(c.panel)),
                         rule::vertical(1).style(theme::divider(c)),
-                        container(self.diff_panel()).width(Fill).height(Fill),
+                        // The terminal's grab area lies over the diff and the terminal
+                        // too, as a second layer that's always there (empty while the
+                        // terminal isn't open), so the diff keeps its state, its scroll
+                        // offset, when the terminal opens or closes.
+                        stack![
+                            column![
+                                container(self.diff_panel()).width(Fill).height(Fill),
+                                self.terminal_panel(),
+                            ],
+                            self.terminal_handle(),
+                        ]
+                        .width(Fill),
                     ]
                     .height(Fill),
                     panels::handles(widths),
@@ -1341,8 +1452,8 @@ impl App {
         if let Some(toasts) = self.toasts.view(c, self.now) {
             layers = layers.push(toasts);
         }
-        if self.dragging.is_some() {
-            layers = layers.push(panels::drag_overlay());
+        if let Some((divider, _)) = self.dragging {
+            layers = layers.push(panels::drag_overlay(divider));
         }
         layers.into()
     }
@@ -1649,8 +1760,8 @@ impl App {
         !self.collapsed.contains(section)
     }
 
-    /// How far open `section` is drawn now: 0 folded away, 1 open, and in between (or
-    /// a little past either end, the easing's overshoot) while it folds.
+    /// How far open `section` is drawn now: 0 folded away, 1 open, and in between while
+    /// it folds.
     fn fold(&self, section: &Section) -> f32 {
         match self.folds.get(section) {
             Some(animation) => animation.interpolate(0.0, 1.0, self.now),

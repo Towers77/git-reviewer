@@ -583,6 +583,68 @@ impl Default for Colors {
     }
 }
 
+/// The embedded terminal's colors for a theme: its text and background (the diff's),
+/// and the 16 colors programs print in, by number: black, red, green, yellow, blue,
+/// magenta, cyan, white. Mapped as Catppuccin's own terminal themes do (magenta is
+/// pink, cyan teal; black and white are surfaces and subtexts, swapped on Latte), and
+/// built from the theme's steps and accents like `Colors`, so any background gets them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalColors {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    /// Faint text (`ESC[2m`): overlay1.
+    pub dim_foreground: Rgb,
+    pub normal: [Rgb; 8],
+    pub bright: [Rgb; 8],
+    /// A third of the way to the background: alacritty dims to two thirds by default,
+    /// but toward black, which wouldn't be fainter on a light background.
+    pub dim: [Rgb; 8],
+}
+
+/// Catppuccin's subtext1, the step under the text (Mocha's `#bac2de`).
+const SUBTEXT1: f32 = 0.889;
+
+impl TerminalColors {
+    pub fn new(settings: &ThemeSettings) -> TerminalColors {
+        let background = settings.background;
+        let text = settings.text;
+        let light = background.luminance() > LIGHT_BACKGROUND;
+        let step = |amount: f32| background.mix(text, amount);
+        let named = |accent: Accent| accent.resolve(light);
+
+        // surface1 and subtext1 for black and white, surface2 and subtext0 for the
+        // bright ones, as in Catppuccin's ports; swapped on a light background, where
+        // black is the dark one.
+        let (black, white, bright_black, bright_white) = if light {
+            (step(SUBTEXT1), step(0.33), step(0.777), step(0.22))
+        } else {
+            (step(0.22), step(SUBTEXT1), step(0.33), step(0.777))
+        };
+        let colors = |black: Rgb, white: Rgb| {
+            [
+                black,
+                named(Accent::Red),
+                named(Accent::Green),
+                named(Accent::Yellow),
+                named(Accent::Blue),
+                named(Accent::Pink),
+                named(Accent::Teal),
+                white,
+            ]
+        };
+        let normal = colors(black, white);
+
+        TerminalColors {
+            foreground: text,
+            background,
+            dim_foreground: step(0.554),
+            normal,
+            bright: colors(bright_black, bright_white),
+            dim: normal.map(|color| color.mix(background, 1.0 / 3.0)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +732,50 @@ mod tests {
             accent: AccentChoice::Custom(Rgb(0xff, 0xdd, 0x00)),
         });
         assert_eq!(yellow.on_accent, Rgb(0x4c, 0x4f, 0x69).color());
+    }
+
+    #[test]
+    fn test_terminal_colors_rebuild_catppuccin_mocha() {
+        // Catppuccin Mocha's own terminal theme, to within one per channel (its ramp is
+        // hand-tuned, see `test_steps_rebuild_catppuccin_mocha`).
+        let mocha = TerminalColors::new(&ThemeSettings {
+            background: MOCHA_BASE,
+            text: MOCHA_TEXT,
+            ..ThemeSettings::default()
+        });
+        let near = |got: Rgb, expected: &str| {
+            let want: Rgb = expected.parse().unwrap();
+            let close = |a: u8, b: u8| a.abs_diff(b) <= 1;
+            assert!(
+                close(got.0, want.0) && close(got.1, want.1) && close(got.2, want.2),
+                "got {got}, Catppuccin has {want}"
+            );
+        };
+        let normal = [
+            "#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de",
+        ];
+        for (got, want) in mocha.normal.into_iter().zip(normal) {
+            near(got, want);
+        }
+        near(mocha.bright[0], "#585b70");
+        near(mocha.bright[7], "#a6adc8");
+        near(mocha.dim_foreground, "#7f849c");
+        assert_eq!(mocha.foreground, MOCHA_TEXT);
+        assert_eq!(mocha.background, MOCHA_BASE);
+    }
+
+    #[test]
+    fn test_terminal_colors_on_a_light_background() {
+        let latte = TerminalColors::new(&ThemeSettings {
+            background: Rgb(0xef, 0xf1, 0xf5),
+            text: Rgb(0x4c, 0x4f, 0x69),
+            ..ThemeSettings::default()
+        });
+        // Latte's accents, and black is the dark one.
+        assert_eq!(latte.normal[1], Accent::Red.latte());
+        assert!(latte.normal[0].luminance() < latte.normal[7].luminance());
+        // Dimmed toward the light background: lighter, not darker.
+        assert!(latte.dim[0].luminance() > latte.normal[0].luminance());
     }
 
     #[test]

@@ -229,7 +229,7 @@ impl App {
             )
             .spacing(2)
             .padding(Padding::ZERO.top(2.0));
-            view = view.push(reveal(worktrees, shown, c.panel));
+            view = view.push(reveal(worktrees, shown));
         }
         view.into()
     }

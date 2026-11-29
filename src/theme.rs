@@ -105,6 +105,20 @@ pub mod layouts {
     /// (other lines are measured: see `app::diff::code_width`).
     pub const DIFF_CHAR_WIDTH: f32 = 1200.0 / 1950.0 * super::text_sizes::SMALL;
     pub const DIFF_HEADER_HEIGHT: f32 = 48.0;
+    /// The terminal panel's bar (its name, hide and end), as tall as VS Code's.
+    pub const TERMINAL_BAR_HEIGHT: f32 = 35.0;
+    /// The terminal's text size: the diff's 14, nudged so a Fira Code character is a
+    /// whole 9 pixels wide (its advance is 1200/1950 em, see `DIFF_CHAR_WIDTH`).
+    /// iced_term rounds its character cells down to whole pixels, so at 14 (8.6px)
+    /// every character sat 0.6px into the next one and the text looked squeezed. A hair
+    /// over the exact 14.625, so measuring can't land just under 9 and round to 8.
+    pub const TERMINAL_TEXT_SIZE: f32 = 14.63;
+    /// The terminal panel's height, its divider and bar included: until it's dragged,
+    /// and the least it's dragged to (the bar and about four lines of the shell).
+    pub const TERMINAL_DEFAULT_HEIGHT: f32 = 300.0;
+    pub const TERMINAL_MIN_HEIGHT: f32 = 110.0;
+    /// The least the terminal leaves the diff above it: its header and about four lines.
+    pub const DIFF_MIN_HEIGHT: f32 = 140.0;
     // Error toast: a long message (e.g. a hook's output) scrolls inside it past this height.
     pub const TOAST_WIDTH: f32 = 420.0;
     pub const TOAST_MAX_HEIGHT: f32 = 240.0;
@@ -123,73 +137,16 @@ pub mod layouts {
     pub const ARCHIVED_LIST_MAX_HEIGHT: f32 = 180.0;
 }
 
-/// How things open and close: quick, with a slight overshoot before they settle.
+/// How things open and close: quick, easing in and out.
 pub mod motion {
     use std::time::Duration;
 
     use iced::animation::Easing;
 
-    pub const DURATION: Duration = Duration::from_millis(240);
-    /// CSS's `cubic-bezier(0.34, 1.4, 0.64, 1)`, the curve picked on the design board:
-    /// it runs a few percent past the end (4–10%, checked in the tests) before settling.
-    pub const EASING: Easing = Easing::Custom(overshoot);
-
-    fn overshoot(x: f32) -> f32 {
-        cubic_bezier(0.34, 1.4, 0.64, 1.0, x)
-    }
-
-    /// A CSS cubic Bézier timing curve through (0, 0) and (1, 1) with control points
-    /// (x1, y1) and (x2, y2), at time `x`: Newton's method finds the curve's `t` whose
-    /// x is `x`, then that `t`'s y is the progress.
-    fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
-        let x = x.clamp(0.0, 1.0);
-        let at = |a: f32, b: f32, t: f32| {
-            let u = 1.0 - t;
-            3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
-        };
-        let slope = |a: f32, b: f32, t: f32| {
-            let u = 1.0 - t;
-            3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
-        };
-
-        let mut t = x;
-        for _ in 0..8 {
-            let error = at(x1, x2, t) - x;
-            let d = slope(x1, x2, t);
-            if error.abs() < 1e-5 || d.abs() < 1e-6 {
-                break;
-            }
-            t = (t - error / d).clamp(0.0, 1.0);
-        }
-        at(y1, y2, t)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn test_overshoot_runs_past_the_end_then_settles() {
-            assert_eq!(overshoot(0.0), 0.0);
-            assert!((overshoot(1.0) - 1.0).abs() < 1e-4);
-            let peak = (0..=100)
-                .map(|i| overshoot(i as f32 / 100.0))
-                .fold(0.0, f32::max);
-            assert!(peak > 1.04 && peak < 1.1, "{peak}");
-            // Rising throughout the first half.
-            assert!(overshoot(0.25) < overshoot(0.5));
-        }
-
-        #[test]
-        fn test_a_straight_curve_is_linear() {
-            for i in 0..=10 {
-                let x = i as f32 / 10.0;
-                assert!(
-                    (cubic_bezier(1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, x) - x).abs() < 1e-3
-                );
-            }
-        }
-    }
+    pub const DURATION: Duration = Duration::from_millis(180);
+    /// A plain ease-in-out (a sine curve, close to CSS's `ease-in-out`): it never runs
+    /// past either end.
+    pub const EASING: Easing = Easing::EaseInOut;
 }
 
 pub mod radii {
@@ -264,6 +221,11 @@ pub mod icons {
     pub const ARROW_DOWN: &[u8] = include_bytes!("../assets/icons/arrow-down.svg");
     /// The changes header's "Merging …" line.
     pub const GIT_MERGE: &[u8] = include_bytes!("../assets/icons/git-merge.svg");
+    /// The changes header's button that opens the worktree's terminal.
+    pub const TERMINAL: &[u8] = include_bytes!("../assets/icons/terminal.svg");
+    /// The terminal panel's hide button, and its show button while it's hidden.
+    pub const CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+    pub const CHEVRON_UP: &[u8] = include_bytes!("../assets/icons/chevron-up.svg");
 
     /// A foldable section's chevron: pointing right while it's folded away (`shown` 0),
     /// turning down as it opens (1), along with the fold's animation.

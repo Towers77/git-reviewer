@@ -131,6 +131,7 @@ impl App {
         self.state.theme = theme;
         self.colors = Colors::new(&theme);
         self.iced_theme = theme::app_theme(&self.colors);
+        self.recolor_shells();
         if self.colors.light != was_light
             && let Some(Ok(diff)) = &mut self.diff
         {

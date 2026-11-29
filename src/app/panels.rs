@@ -1,21 +1,78 @@
-//! Draggable panel widths, like VS Code's sashes: the sidebar and the changes panel each
+//! Draggable panel sizes, like VS Code's sashes: the sidebar and the changes panel each
 //! get the width the user drags the divider on their right to, and the diff takes the
-//! rest. Widths are logical pixels. The panels start at the window's left edge, so a
-//! divider's position is simply the cursor's x.
+//! rest; the terminal gets the height its divider is dragged to, under the diff. Sizes
+//! are logical pixels. The panels start at the window's left edge and the terminal ends
+//! at its bottom, so a divider's position is simply the cursor's x, or the window's
+//! height less the cursor's y.
 
 use iced::event::{self, Status};
-use iced::widget::{mouse_area, opaque, row, space};
+use iced::widget::{column, mouse_area, opaque, row, space};
 use iced::{Element, Event, Fill, Subscription, mouse, window};
 use serde::{Deserialize, Serialize};
 
 use super::{Message, changes};
 use crate::theme::layouts;
 
-/// The divider on the right of a panel.
+/// The divider on the right of a panel, or the one over the terminal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Divider {
     Sidebar,
     Changes,
+    Terminal,
+}
+
+impl Divider {
+    /// The cursor over the divider, and while it's dragged.
+    fn interaction(self) -> mouse::Interaction {
+        match self {
+            Divider::Sidebar | Divider::Changes => mouse::Interaction::ResizingHorizontally,
+            Divider::Terminal => mouse::Interaction::ResizingVertically,
+        }
+    }
+}
+
+/// The terminal panel's height the user chose, its divider and bar included. A short
+/// window may show less (see `fitted`); this stays untouched for when it grows again.
+/// Saved in `state.toml`, like `PanelWidths`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalHeight {
+    pub height: f32,
+}
+
+impl Default for TerminalHeight {
+    fn default() -> Self {
+        TerminalHeight {
+            height: layouts::TERMINAL_DEFAULT_HEIGHT,
+        }
+    }
+}
+
+impl TerminalHeight {
+    /// The height shown in a window `window_height` tall: what leaves the diff its
+    /// minimum, and never under the terminal's own minimum.
+    pub fn fitted(self, window_height: f32) -> f32 {
+        // `min` then `max`, not `clamp`, as in `PanelWidths::dragged`.
+        self.height
+            .min(terminal_room(window_height))
+            .max(layouts::TERMINAL_MIN_HEIGHT)
+    }
+
+    /// The height after dragging the terminal's divider to `y`, in a window
+    /// `window_height` tall.
+    pub fn dragged(y: f32, window_height: f32) -> TerminalHeight {
+        TerminalHeight {
+            height: (window_height - y)
+                .min(terminal_room(window_height))
+                .max(layouts::TERMINAL_MIN_HEIGHT),
+        }
+    }
+}
+
+/// The most the terminal may take in a window `window_height` tall: everything under
+/// the top bar but the diff's minimum.
+fn terminal_room(window_height: f32) -> f32 {
+    window_height - layouts::TOP_BAR_HEIGHT - layouts::DIVIDER_WIDTH - layouts::DIFF_MIN_HEIGHT
 }
 
 /// The widths the user chose. The window may be too narrow to show them in full; then
@@ -93,6 +150,8 @@ impl PanelWidths {
                     changes: both - sidebar,
                 }
             }
+            // Not a width: see `TerminalHeight::dragged`.
+            Divider::Terminal => self,
         }
     }
 }
@@ -131,25 +190,38 @@ pub fn handles<'a>(widths: PanelWidths) -> Element<'a, Message> {
 fn handle<'a>(divider: Divider) -> Element<'a, Message> {
     mouse_area(space().width(layouts::DIVIDER_HANDLE_WIDTH).height(Fill))
         .on_press(Message::DividerGrabbed(divider))
-        .interaction(mouse::Interaction::ResizingHorizontally)
+        .interaction(divider.interaction())
         .into()
 }
 
-/// Laid over the whole window while a divider is dragged: it keeps the resize cursor
-/// wherever the cursor goes, and stops the rows underneath from lighting up or taking
-/// clicks, as in VS Code.
-pub fn drag_overlay<'a>() -> Element<'a, Message> {
-    opaque(
-        mouse_area(space().width(Fill).height(Fill))
-            .interaction(mouse::Interaction::ResizingHorizontally),
-    )
+/// The terminal divider's grab area, laid over the diff's column like `handles`: a strip
+/// centered on the 1px line over a terminal panel `height` tall.
+pub fn terminal_handle<'a>(height: f32) -> Element<'a, Message> {
+    let overhang = (layouts::DIVIDER_HANDLE_WIDTH - layouts::DIVIDER_WIDTH) / 2.0;
+    let divider = Divider::Terminal;
+
+    column![
+        space().height(Fill),
+        mouse_area(space().width(Fill).height(layouts::DIVIDER_HANDLE_WIDTH))
+            .on_press(Message::DividerGrabbed(divider))
+            .interaction(divider.interaction()),
+        space().height(height - layouts::DIVIDER_WIDTH - overhang),
+    ]
+    .into()
 }
 
-/// The window's width, when it opens and whenever it's resized.
-pub fn window_width() -> Subscription<Message> {
+/// Laid over the whole window while `divider` is dragged: it keeps the resize cursor
+/// wherever the cursor goes, and stops the rows underneath from lighting up or taking
+/// clicks, as in VS Code.
+pub fn drag_overlay<'a>(divider: Divider) -> Element<'a, Message> {
+    opaque(mouse_area(space().width(Fill).height(Fill)).interaction(divider.interaction()))
+}
+
+/// The window's size, when it opens and whenever it's resized.
+pub fn window_size() -> Subscription<Message> {
     event::listen_with(|event, _status, _window| match event {
         Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
-            Some(Message::WindowResized(size.width))
+            Some(Message::WindowResized(size))
         }
         _ => None,
     })
@@ -161,7 +233,7 @@ pub fn window_width() -> Subscription<Message> {
 pub fn drag_events() -> Subscription<Message> {
     event::listen_with(|event, _status: Status, _window| match event {
         Event::Mouse(mouse::Event::CursorMoved { position }) => {
-            Some(Message::DividerDragged(position.x))
+            Some(Message::DividerDragged(position))
         }
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
             Some(Message::DividerReleased)
@@ -276,6 +348,41 @@ mod tests {
         assert_eq!(
             dragged.sidebar + dragged.changes,
             WIDE - layouts::DIFF_MIN_WIDTH - 2.0
+        );
+    }
+
+    /// A window tall enough for any of the terminal heights below.
+    const TALL: f32 = 1000.0;
+
+    #[test]
+    fn test_terminal_fitted_keeps_a_height_that_fits() {
+        assert_eq!(TerminalHeight::default().fitted(TALL), 300.0);
+    }
+
+    #[test]
+    fn test_terminal_fitted_leaves_the_diff_its_minimum() {
+        let height = TerminalHeight { height: 900.0 };
+        let below_top_bar = TALL - layouts::TOP_BAR_HEIGHT - 1.0;
+        assert_eq!(
+            height.fitted(TALL),
+            below_top_bar - layouts::DIFF_MIN_HEIGHT
+        );
+        // Too short for both minimums: the terminal keeps its own.
+        assert_eq!(height.fitted(100.0), layouts::TERMINAL_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn test_terminal_dragged_is_measured_from_the_bottom() {
+        // The divider at y 600 in a 1000px window: 400px below it.
+        assert_eq!(TerminalHeight::dragged(600.0, TALL).height, 400.0);
+        // Stops at the terminal's minimum going down, the diff's going up.
+        assert_eq!(
+            TerminalHeight::dragged(TALL, TALL).height,
+            layouts::TERMINAL_MIN_HEIGHT
+        );
+        assert_eq!(
+            TerminalHeight::dragged(0.0, TALL).height,
+            TerminalHeight { height: TALL }.fitted(TALL)
         );
     }
 

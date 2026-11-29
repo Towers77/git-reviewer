@@ -41,6 +41,8 @@ fn main() -> iced::Result {
         .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/FiraCode-Regular.ttf").as_slice())
+        // For the terminal's bold text (the diff never draws any).
+        .font(include_bytes!("../assets/fonts/FiraCode-Bold.ttf").as_slice())
         .theme(App::theme)
         .run()
 }

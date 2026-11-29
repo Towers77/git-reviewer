@@ -10,8 +10,8 @@ use iced::{Element, Event, Length, Rectangle, Size, Theme, Vector, mouse};
 
 use super::Message;
 
-/// `content`, laid out whole and taking `shown` of its height (0 none, 1 all of it,
-/// a little past 1 while the easing overshoots), drawn moved by `offset`.
+/// `content`, laid out whole and taking `shown` of its height (0 none, 1 all of it),
+/// drawn moved by `offset`.
 pub(super) fn slide<'a>(
     content: impl Into<Element<'a, Message>>,
     shown: f32,

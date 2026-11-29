@@ -134,6 +134,9 @@ impl From<TerminalSize> for WindowSize {
 pub struct Backend {
     term: Arc<FairMutex<Term<EventProxy>>>,
     size: TerminalSize,
+    /// git-reviewer: the size the PTY was last told (lines, columns, cell width and
+    /// height), so it's told again only when that changes (see `resize`).
+    pty_size: (u16, u16, u16, u16),
     notifier: Notifier,
     last_content: RenderableContent,
     pub(crate) url_regex: RegexSearch,
@@ -183,6 +186,13 @@ impl Backend {
         Ok(Self {
             term: term.clone(),
             size: terminal_size,
+            // The size the PTY was opened at, above.
+            pty_size: (
+                terminal_size.num_lines,
+                terminal_size.num_cols,
+                terminal_size.cell_width,
+                terminal_size.cell_height,
+            ),
             notifier,
             last_content: initial_content,
             url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
@@ -439,9 +449,15 @@ impl Backend {
             .floor() as u16;
         let cols = (self.size.layout_width / self.size.cell_width as f32)
             .floor() as u16;
-        if lines > 0 && cols > 0 {
+        // git-reviewer: only when the size changed. Every command ends with a resize
+        // (`Terminal::sync_font`), and on Windows each one, even to the same size,
+        // makes ConPTY redraw the whole screen, which wiped a selection as it was
+        // dragged (and redrew the screen on every key typed).
+        let wanted = (lines, cols, self.size.cell_width, self.size.cell_height);
+        if lines > 0 && cols > 0 && wanted != self.pty_size {
             self.size.num_lines = lines;
             self.size.num_cols = cols;
+            self.pty_size = wanted;
             self.notifier.on_resize(self.size.into());
             terminal.resize(TermSize::new(
                 self.size.num_cols as usize,

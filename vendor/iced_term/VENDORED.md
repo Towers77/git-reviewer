@@ -23,6 +23,10 @@ Every change is marked with a `git-reviewer:` comment.
   other key the terminal uses. It sends nothing to the shell, so it wasn't, and the
   app's own Ctrl/Cmd+C (copy the diff's selection) then ran too, replacing what was
   just copied.
+- `src/backend.rs`: the PTY is told its size only when it changes (`Backend::pty_size`).
+  Every command ends with a resize, and on Windows even a same-size one makes ConPTY
+  redraw the whole screen: that wiped a selection within 100 ms, so nothing could be
+  selected, and redrew the screen on every key typed.
 
 Left out of the copy: the package's `docs/` (the README's images), `Cargo.lock`,
 `CHANGELOG.md` and `Cargo.toml.orig`.
